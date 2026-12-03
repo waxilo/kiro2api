@@ -2274,6 +2274,7 @@ fn respond_sse_stream_fetch(
     entry: Option<Arc<DedupEntry>>,
     dedup: Arc<DedupStore>,
     active_requests: Arc<AtomicUsize>,
+    responses_channel: bool,
 ) {
     // 只有真正会打 GenerateAssistantResponse 的 leader 才占用上游并发许可。
     let Some(permit) = try_acquire_request(&active_requests, MAX_CONCURRENT_REQUESTS) else {
@@ -2340,15 +2341,34 @@ fn respond_sse_stream_fetch(
 
         // 首字节前透明重试：拿到上游首个数据块之前不发 message_start，
         // 建连/首读失败可整体重做，客户端无感；空窗期由心跳线程的 SSE 注释顶住。
-        let reader: Box<dyn Read> = match kiro_post_seeded(
-            &auth.runtime,
-            auth.as_ref(),
-            &runtime_url,
-            "KiroRuntimeService.GenerateAssistantResponse",
-            &built,
-            "[stream]",
-        ) {
-            Ok(SeededUpstream::Seeded(body)) => Box::new(body),
+        let upstream_url = if responses_channel {
+            super::upstream_responses::responses_endpoint(&runtime_url)
+        } else {
+            runtime_url.clone()
+        };
+        let body_log = truncate_for_log(&serde_json::to_string(&built).unwrap_or_default(), 2048);
+        let reader: Box<dyn Read> = match kiro_post_seeded_with("[stream]", &body_log, || {
+            if responses_channel {
+                super::upstream_responses::responses_post(&auth.runtime, auth.as_ref(), &upstream_url, &built)
+            } else {
+                kiro_post(
+                    &auth.runtime,
+                    auth.as_ref(),
+                    &runtime_url,
+                    "KiroRuntimeService.GenerateAssistantResponse",
+                    &built,
+                )
+            }
+        }) {
+            Ok(SeededUpstream::Seeded(body)) => {
+                if responses_channel {
+                    // 新通道的流是 Responses SSE：先适配成内部 Event Stream，
+                    // 既有出参管道（Anthropic SSE 翻译）零改动接手。
+                    Box::new(super::upstream_responses::ResponsesEventAdapter::new(body))
+                } else {
+                    Box::new(body)
+                }
+            }
             Ok(SeededUpstream::Empty(response)) => Box::new(response),
             Ok(SeededUpstream::Status(response)) => {
                 health.record_failure();
@@ -2357,17 +2377,9 @@ fn respond_sse_stream_fetch(
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 diag_log(&format!(
                     "[stream] status={status} body={} resp={text}",
-                    truncate_for_log(&serde_json::to_string(&built).unwrap_or_default(), 2048)
+                    body_log
                 ));
-                let message = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("message")
-                            .or_else(|| v.get("reason"))
-                            .and_then(|m| m.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or(text);
+                let message = upstream_error_message(&text);
                 send(message_start);
                 finish_sse_after_error(&mut send, &message);
                 if let Some(entry) = &entry {
@@ -2477,6 +2489,7 @@ fn respond_openai_sse_stream_fetch(
     entry: Option<Arc<DedupEntry>>,
     dedup: Arc<DedupStore>,
     active_requests: Arc<AtomicUsize>,
+    responses_channel: bool,
 ) {
     let Some(permit) = try_acquire_request(&active_requests, MAX_CONCURRENT_REQUESTS) else {
         if let Some(entry) = &entry {
@@ -2520,16 +2533,35 @@ fn respond_openai_sse_stream_fetch(
 
         // Responses 的首帧（response.created / in_progress）由出参管道自己发；
         // chat 的首帧是 role 声明 chunk。两者都推迟到上游提交后发出，
-        // 建连/首读失败时整体重做，客户端无感（见 kiro_post_seeded）。
-        let reader: Box<dyn Read> = match kiro_post_seeded(
-            &auth.runtime,
-            auth.as_ref(),
-            &runtime_url,
-            "KiroRuntimeService.GenerateAssistantResponse",
-            &built,
-            "[openai-stream]",
-        ) {
-            Ok(SeededUpstream::Seeded(body)) => Box::new(body),
+        // 建连/首读失败时整体重做，客户端无感（见 kiro_post_seeded_with）。
+        let upstream_url = if responses_channel {
+            super::upstream_responses::responses_endpoint(&runtime_url)
+        } else {
+            runtime_url.clone()
+        };
+        let body_log = truncate_for_log(&serde_json::to_string(&built).unwrap_or_default(), 2048);
+        let reader: Box<dyn Read> = match kiro_post_seeded_with("[openai-stream]", &body_log, || {
+            if responses_channel {
+                super::upstream_responses::responses_post(&auth.runtime, auth.as_ref(), &upstream_url, &built)
+            } else {
+                kiro_post(
+                    &auth.runtime,
+                    auth.as_ref(),
+                    &runtime_url,
+                    "KiroRuntimeService.GenerateAssistantResponse",
+                    &built,
+                )
+            }
+        }) {
+            Ok(SeededUpstream::Seeded(body)) => {
+                if responses_channel {
+                    // 新通道的流是 Responses SSE：先适配成内部 Event Stream，
+                    // 既有出参管道（OpenAI / Responses 翻译）零改动接手。
+                    Box::new(super::upstream_responses::ResponsesEventAdapter::new(body))
+                } else {
+                    Box::new(body)
+                }
+            }
             Ok(SeededUpstream::Empty(response)) => Box::new(response),
             Ok(SeededUpstream::Status(response)) => {
                 health.record_failure();
@@ -2538,17 +2570,9 @@ fn respond_openai_sse_stream_fetch(
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 diag_log(&format!(
                     "[openai-stream] status={status} body={} resp={text}",
-                    truncate_for_log(&serde_json::to_string(&built).unwrap_or_default(), 2048)
+                    body_log
                 ));
-                let message = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("message")
-                            .or_else(|| v.get("reason"))
-                            .and_then(|m| m.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or(text);
+                let message = upstream_error_message(&text);
                 if flavor == SseFlavor::Chat {
                     send(openai_sse_data(&openai_role_chunk(&chat_id, &response_model)));
                 }
@@ -2703,8 +2727,24 @@ fn respond_replayed_sse(request: Request, bytes: Vec<u8>) {
 
 // ============ Kiro 上游调用 ============
 
-fn build_kiro_headers(auth: &Auth, target: &str) -> Result<reqwest::header::HeaderMap, String> {
-    let authorization = auth
+/// 从上游错误体提取人话：兼容老协议（`message` / `reason`）与新通道
+/// （`error.message`，Responses 风格）。两种协议共用同一收尾逻辑。
+fn upstream_error_message(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|error| error.get("message"))
+                .filter(|m| !m.is_null())
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("reason"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| text.to_string())
+}
+
+fn build_kiro_headers(auth: &Auth, target: &str) -> Result<reqwest::header::HeaderMap, String> {    let authorization = auth
         .get_authorization()?
         .ok_or_else(|| "Missing Kiro credentials. Sign in to Kiro IDE first.".to_string())?;
     let mut headers = reqwest::header::HeaderMap::new();
@@ -2746,12 +2786,38 @@ fn kiro_post(
     Ok(response)
 }
 
+/// 构造发往上游的请求体：Claude 系走新通道（Responses 形状，见 upstream_responses），
+/// 其余模型走老协议 GenerateAssistantResponse。三个入口（Anthropic / OpenAI Chat /
+/// OpenAI Responses）共用，入参都是归一化后的 Anthropic 形状。
+fn build_outbound_request(
+    body: &Value,
+    kiro_model: &str,
+    profile_arn: Option<&str>,
+    model_schema: Option<&Value>,
+) -> Result<Value, String> {
+    if super::upstream_responses::uses_responses_channel(kiro_model) {
+        return super::upstream_responses::build_responses_request(body, kiro_model, profile_arn);
+    }
+    match model_schema {
+        Some(schema) => build_kiro_request_with_schema(body, kiro_model, profile_arn, schema),
+        None => build_kiro_request(body, kiro_model, profile_arn),
+    }
+}
+
 fn call_kiro_generate(
     client: &Client,
     auth: &Auth,
     config: &ProxyConfig,
     body: &Value,
 ) -> Result<Vec<KiroEvent>, String> {
+    // Claude 系走新出站通道：不同端点、不同头、不同流格式，收集器之后共用。
+    if super::upstream_responses::uses_responses_channel(
+        body.get("model").and_then(Value::as_str).unwrap_or(""),
+    ) {
+        let url = super::upstream_responses::responses_endpoint(&config.runtime_url);
+        let response = super::upstream_responses::responses_post(client, auth, &url, body)?;
+        return super::upstream_responses::collect_responses_events(response);
+    }
     let response = kiro_post(
         client,
         auth,
@@ -2814,17 +2880,7 @@ enum SeededUpstream {
 /// 带「首字节前透明重试」的流式上游请求：建连失败与首读失败时重做整个请求
 /// （首帧未发、dedup 缓冲为空，客户端无感）。非 2xx 不重试；重试耗尽返回
 /// 最后一次的错误。每次失败的尝试都写诊断日志，便于定位上游断流的真实原因。
-fn kiro_post_seeded(
-    client: &Client,
-    auth: &Auth,
-    url: &str,
-    target: &str,
-    body: &Value,
-    tag: &str,
-) -> Result<SeededUpstream, String> {
-    let body_log = truncate_for_log(&serde_json::to_string(body).unwrap_or_default(), 2048);
-    kiro_post_seeded_with(tag, &body_log, || kiro_post(client, auth, url, target, body))
-}
+/// 请求怎么发由调用方闭包决定（老协议 / 新 Responses 通道共用）。
 
 /// `kiro_post_seeded` 的可注入版本：请求怎么发由调用方决定，便于测试。
 fn kiro_post_seeded_with(
@@ -2894,6 +2950,11 @@ fn resolve_profile_arn(auth: &Auth) -> Result<Option<String>, String> {
 fn resolve_kiro_model(auth: &Auth, requested: &str, default_model: &str) -> Result<String, String> {
     let specified = !requested.trim().is_empty();
     let base = normalize_kiro_model(if specified { Some(requested) } else { None }, default_model);
+    // Claude 系走新出站通道（见 upstream_responses）：账户清单已被上游撤掉 Claude，
+    // 清单校验对它们不再适用 —— 放行原模型，由新通道显式裁决，绝不替换。
+    if super::upstream_responses::uses_responses_channel(&base) {
+        return Ok(base);
+    }
     let available = match auth.list_available_models() {
         Ok(models) if !models.is_empty() => models,
         _ => return Ok(base),
@@ -3125,12 +3186,8 @@ fn handle_messages(
     };
 
     let model_schema = auth.model_schema(&kiro_model);
-    let build_result = match &model_schema {
-        Some(schema) => {
-            build_kiro_request_with_schema(&body, &kiro_model, profile_arn.as_deref(), schema)
-        }
-        None => build_kiro_request(&body, &kiro_model, profile_arn.as_deref()),
-    };
+    let build_result =
+        build_outbound_request(&body, &kiro_model, profile_arn.as_deref(), model_schema.as_ref());
     let built = match build_result {
         Ok(built) => built,
         Err(e) => {
@@ -3160,6 +3217,7 @@ fn handle_messages(
             dedup_entry,
             dedup,
             active_requests,
+            super::upstream_responses::uses_responses_channel(&kiro_model),
         );
     }
 
@@ -3382,12 +3440,8 @@ fn handle_openai_chat_completions(
     };
 
     let model_schema = auth.model_schema(&kiro_model);
-    let build_result = match &model_schema {
-        Some(schema) => {
-            build_kiro_request_with_schema(&body, &kiro_model, profile_arn.as_deref(), schema)
-        }
-        None => build_kiro_request(&body, &kiro_model, profile_arn.as_deref()),
-    };
+    let build_result =
+        build_outbound_request(&body, &kiro_model, profile_arn.as_deref(), model_schema.as_ref());
     let built = match build_result {
         Ok(built) => built,
         Err(e) => {
@@ -3422,6 +3476,7 @@ fn handle_openai_chat_completions(
             dedup_entry,
             dedup,
             active_requests,
+            super::upstream_responses::uses_responses_channel(&kiro_model),
         );
     }
 
@@ -3609,12 +3664,8 @@ fn handle_openai_responses(
     };
 
     let model_schema = auth.model_schema(&kiro_model);
-    let build_result = match &model_schema {
-        Some(schema) => {
-            build_kiro_request_with_schema(&body, &kiro_model, profile_arn.as_deref(), schema)
-        }
-        None => build_kiro_request(&body, &kiro_model, profile_arn.as_deref()),
-    };
+    let build_result =
+        build_outbound_request(&body, &kiro_model, profile_arn.as_deref(), model_schema.as_ref());
     let built = match build_result {
         Ok(built) => built,
         Err(e) => {
@@ -3649,6 +3700,7 @@ fn handle_openai_responses(
             dedup_entry,
             dedup,
             active_requests,
+            super::upstream_responses::uses_responses_channel(&kiro_model),
         );
     }
 
@@ -3775,9 +3827,26 @@ mod tests {
             String::new(),
             String::new(),
         );
-        let resolved = resolve_kiro_model(&auth, "claude-sonnet-4-5", "auto")
+        let resolved = resolve_kiro_model(&auth, "glm-5", "auto")
             .expect("清单不可用时不报错，按请求透传");
-        assert_eq!(resolved, "claude-sonnet-4.5");
+        assert_eq!(resolved, "glm-5");
+    }
+
+    /// Claude 系走新出站通道：账户清单已不含 Claude，清单校验对它们直接放行
+    /// （由新通道显式裁决，见 upstream_responses），不走「不可用」报错。
+    #[test]
+    fn claude_models_bypass_the_account_list() {
+        let auth = Auth::new(
+            std::env::temp_dir().join(format!("k2a-no-creds-{}", Uuid::new_v4())),
+            None,
+            String::new(),
+            String::new(),
+        );
+        for requested in ["claude-opus-5.5", "claude-sonnet-4-5", "claude-haiku-4.5"] {
+            let resolved = resolve_kiro_model(&auth, requested, "auto")
+                .unwrap_or_else(|e| panic!("{requested} 必须放行: {e}"));
+            assert_eq!(resolved, normalize_kiro_model(Some(requested), "auto"));
+        }
     }
 
     /// 不可用时的错误文案必须把账户真实可用的模型列出来，客户端才知道该改什么。
@@ -6761,6 +6830,182 @@ mod tests {
                     println!("[live] effort={effort} events={counts:?}");
                 }
                 Err(e) => println!("[live] effort={effort} error={e}"),
+            }
+        }
+    }
+
+    /// 临时手工验证（非 CI）：下游到底有没有「让它吐明文思考」的开关。
+    ///
+    /// 2026-11-23 17:57 起，同一份请求从 15 段明文变成 `redactedContent` 密文。
+    /// 这里横向扫模型族、档位、thinking 声明形状（adaptive / display=omitted /
+    /// 原生 enabled+budget_tokens / 干脆不带 thinking），看哪一种还能拿到明文
+    /// `reasoningText`。直接打上游，不经过代理的 Responses 翻译。
+    ///
+    /// 运行：cargo test -p kiro2api --lib kiro::server::tests::live_plaintext_thinking_matrix -- --ignored --nocapture
+    #[test]
+    #[ignore = "requires real Kiro SSO credentials"]
+    fn live_plaintext_thinking_matrix() {
+        use std::collections::BTreeSet;
+
+        let config = ProxyConfig {
+            host: "127.0.0.1".to_string(),
+            port: 5057,
+            proxy_api_key: None,
+            default_model: "claude-opus-5".to_string(),
+            runtime_url: "https://runtime.us-east-1.kiro.dev/".to_string(),
+            management_url: "https://management.us-east-1.kiro.dev/".to_string(),
+            sso_cache_dir: crate::paths::kiro_sso_cache_dir(),
+            profile_arn_override: None,
+        };
+        let auth = Auth::new(
+            config.sso_cache_dir.clone(),
+            None,
+            config.runtime_url.clone(),
+            config.management_url.clone(),
+        );
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap();
+
+        let base = json!({
+            "model": "claude-opus-5",
+            "stream": true,
+            "reasoning": { "effort": "high", "summary": "auto" },
+            "instructions": "你是严谨的助手，先推理再作答。",
+            "input": "笼子里鸡兔共 35 个头、94 只脚，各几只？先算清再给结论。",
+        });
+
+        // (标签, 模型, effort, 顶层 thinking 覆盖, additionalModelRequestFields 覆盖)
+        let cases: Vec<(&str, &str, &str, Option<Value>, Option<Value>)> = vec![
+            ("c1 no-thinking", "claude-opus-5", "high", Some(Value::Null), None),
+            ("c2 adaptive+summarized", "claude-opus-5", "high", Some(json!({ "type": "adaptive", "display": "summarized" })), None),
+            ("c3 adaptive+omitted", "claude-opus-5", "high", Some(json!({ "type": "adaptive", "display": "omitted" })), None),
+            ("c4 adaptive-no-display", "claude-opus-5", "high", Some(json!({ "type": "adaptive" })), None),
+            ("c5 thinking-disabled", "claude-opus-5", "high", Some(json!({ "type": "disabled" })), None),
+            ("c6 no-thinking no-effort", "claude-opus-5", "none", Some(Value::Null), None),
+            ("c7 no-thinking effort-low", "claude-opus-5", "low", Some(Value::Null), None),
+            ("c8 no-thinking effort-max", "claude-opus-5", "max", Some(Value::Null), None),
+            ("c9 bare", "claude-opus-5", "none", Some(Value::Null), None),
+            ("g1 gpt redacted", "gpt-5.6-sol", "high", None, None),
+        ];
+
+        // profileArn 为空会被上游判成 Improperly formed request，必须先解析出来。
+        let profile_arn = match resolve_profile_arn(&auth) {
+            Ok(arn) => arn,
+            Err(e) => {
+                println!("[live] resolve_profile_arn failed: {e}");
+                return;
+            }
+        };
+
+        for (label, model, effort, thinking, extra_fields) in cases {
+            let mut responses_body = base.clone();
+            responses_body["model"] = json!(model);
+            if effort == "none" {
+                if let Some(object) = responses_body.as_object_mut() {
+                    object.remove("reasoning");
+                }
+            } else {
+                responses_body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
+            }
+            let mut anthropic_body = match responses_request_to_anthropic(&responses_body) {
+                Ok(body) => body,
+                Err(e) => {
+                    println!("[live] {label} convert error={e}");
+                    continue;
+                }
+            };
+            if let Some(object) = anthropic_body.as_object_mut() {
+                match thinking {
+                    Some(Value::Null) => {
+                        object.remove("thinking");
+                    }
+                    Some(value) => {
+                        object.insert("thinking".to_string(), value);
+                    }
+                    None => {}
+                }
+                if let Some(extra) = extra_fields {
+                    object.insert("additional_model_request_fields".to_string(), extra);
+                }
+            }
+            let arn = profile_arn.as_deref();
+            let built = match auth.model_schema(model) {
+                Some(schema) => build_kiro_request_with_schema(&anthropic_body, model, arn, &schema),
+                None => build_kiro_request(&anthropic_body, model, arn),
+            };
+            let built = match built {
+                Ok(built) => built,
+                Err(e) => {
+                    println!("[live] {label} build error={e}");
+                    continue;
+                }
+            };
+            let sent_thinking = built
+                .get("additionalModelRequestFields")
+                .and_then(|fields| fields.get("thinking"))
+                .map(|thinking| thinking.to_string())
+                .or_else(|| {
+                    built
+                        .get("additionalModelRequestFields")
+                        .and_then(|fields| fields.get("reasoning"))
+                        .map(|reasoning| format!("reasoning={reasoning}"))
+                })
+                .unwrap_or_else(|| "(none)".to_string());
+
+            match call_kiro_generate(&client, &auth, &config, &built) {
+                Ok(events) => {
+                    let mut texts = String::new();
+                    let mut redacted = 0usize;
+                    let mut signatures = 0usize;
+                    let mut reasoning_events = 0usize;
+                    let mut keys: BTreeSet<String> = BTreeSet::new();
+                    let mut others: BTreeSet<String> = BTreeSet::new();
+                    for event in &events {
+                        if event.event_type == "reasoningContentEvent" {
+                            reasoning_events += 1;
+                            let (text, signature) =
+                                crate::kiro::eventstream::extract_reasoning_parts(&event.payload);
+                            texts.push_str(&text);
+                            if signature.is_some() {
+                                signatures += 1;
+                            }
+                            if let Some(blob) = event.payload.get("redactedContent").and_then(|v| v.as_str()) {
+                                redacted += 1;
+                                if redacted == 1 {
+                                    use base64::Engine as _;
+                                    let raw = base64::engine::general_purpose::STANDARD
+                                        .decode(blob)
+                                        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(blob))
+                                        .unwrap_or_default();
+                                    let head: String = raw
+                                        .iter()
+                                        .take(1100)
+                                        .map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' })
+                                        .collect();
+                                    println!(
+                                        "[live]   blob len={} head={head}",
+                                        raw.len()
+                                    );
+                                }
+                            }
+                            if let Some(object) = event.payload.as_object() {
+                                for key in object.keys() {
+                                    keys.insert(key.clone());
+                                }
+                            }
+                        } else {
+                            others.insert(event.event_type.clone());
+                        }
+                    }
+                    let sample: String = texts.chars().take(50).collect();
+                    println!(
+                        "[live] {label:<20} model={model:<18} sent={sent_thinking} ev={reasoning_events} chars={} redacted={redacted} sig={signatures} keys={keys:?} other={others:?} sample={sample:?}",
+                        texts.chars().count()
+                    );
+                }
+                Err(e) => println!("[live] {label} error={e}"),
             }
         }
     }

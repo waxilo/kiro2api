@@ -3,6 +3,10 @@ node_modules/
 dist/
 src-tauri/target/
 
+# 本机 DLP 拦 cargo 网络，手动填充的 vendor 缓存与 cargo 配置（不入库）
+src-tauri/vendor/
+src-tauri/.cargo/
+
 # 签名私钥绝不入库（发布时通过 GitHub Secrets 注入）
 *.key
 src-tauri/tauri.key

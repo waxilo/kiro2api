@@ -26,6 +26,7 @@ pub mod responses;
 pub mod server;
 pub mod service;
 pub mod transform;
+pub mod upstream_responses;
 
 pub use login::*;
 pub use service::*;

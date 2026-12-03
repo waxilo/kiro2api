@@ -261,8 +261,12 @@ fn parse_event_stream(input: &[u8]) -> Vec<KiroEvent> {
 
 /// 测试专用：构造一条合法的 Event Stream 帧。server 的管道测试借它喂
 /// 「正常完成」与「事件间干净断流」两类上游流。
-#[cfg(test)]
-pub(crate) fn build_frame(event_type: &str, payload: &Value) -> Vec<u8> {
+/// 构造一条合法的 Event Stream 帧。
+///
+/// 除测试喂流外，还被出站通道适配器（`upstream_responses`）使用：上游
+/// `/v1/responses` 的 SSE 事件流先翻译回内部事件，再编码成本格式，
+/// 让既有出参管道零改动接手。
+pub(crate) fn encode_frame(event_type: &str, payload: &Value) -> Vec<u8> {
     let name = b":event-type";
     let value = event_type.as_bytes();
     let mut headers = Vec::new();
@@ -284,6 +288,12 @@ pub(crate) fn build_frame(event_type: &str, payload: &Value) -> Vec<u8> {
     let message_crc = crc32(&frame);
     frame.extend_from_slice(&message_crc.to_be_bytes());
     frame
+}
+
+/// 测试沿用旧名。
+#[cfg(test)]
+pub(crate) fn build_frame(event_type: &str, payload: &Value) -> Vec<u8> {
+    encode_frame(event_type, payload)
 }
 
 #[cfg(test)]

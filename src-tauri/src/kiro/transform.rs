@@ -1818,7 +1818,7 @@ impl TextToolRecoveryGuard {
 
 // ============ Anthropic ↔ Kiro ============
 
-fn system_to_text(system: &Value) -> String {
+pub(crate) fn system_to_text(system: &Value) -> String {
     if system.is_null() {
         return String::new();
     }
@@ -2299,7 +2299,7 @@ fn apply_thinking_fields(extra: &mut Map<String, Value>, thinking: &Value) {
 /// 两条入站路径都看：顶层 `thinking`，以及会被原样深合并进 extra 的
 /// `additionalModelRequestFields.thinking`（驼峰与下划线两种写法都认）。
 /// 只用于决定要不要补默认 effort —— 显式档位不受影响。
-fn thinking_disabled(body: &Value) -> bool {
+pub(crate) fn thinking_disabled(body: &Value) -> bool {
     let disabled = |thinking: Option<&Value>| {
         thinking
             .and_then(|thinking| thinking.get("type"))
