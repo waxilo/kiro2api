@@ -391,14 +391,158 @@ fn write_app_files() -> Result<(), String> {
 
 // ============ 进程生命周期 ============
 
+/// 收养决策（纯函数）：磁盘记录 + 健康探测 → 复用还是视为陈旧记录。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdoptDecision {
+    /// 磁盘记录的实例健康，直接复用该端口（不 spawn 新进程）。
+    Adopt(u16),
+    /// 记录失效（无记录 / 健康检查不过），走正常拉起并清掉记录。
+    Stale,
+}
+
+/// 收养判定：只信 `/health` 实测（端口误配 + 恰好 200 的概率可忽略，
+/// 且收养失败会由 `proxy_fetch` 的清理路径自愈）。
+pub fn adopt_decision(record: Option<&HandshakeInfo>, health_ok: bool) -> AdoptDecision {
+    match (record, health_ok) {
+        (Some(info), true) => AdoptDecision::Adopt(info.port),
+        _ => AdoptDecision::Stale,
+    }
+}
+
 struct SidecarProc {
     port: u16,
     #[allow(dead_code)]
     pid: u32,
-    child: Child,
+    /// 收养来的实例没有子进程句柄（不是本进程 spawn 的），kill 走 best-effort。
+    child: Option<Child>,
+    /// Windows Job Object 句柄（KILL_ON_JOB_CLOSE），0 = 无（非 Windows / 绑定失败）。
+    #[cfg(target_os = "windows")]
+    job_handle: isize,
 }
 
 static SIDECAR: Mutex<Option<SidecarProc>> = Mutex::new(None);
+
+/// 运行中实例的握手记录：跨重启防重复拉起的关键。
+/// kiro2api 崩溃/被杀时 `shutdown()` 不会执行，有了它下次启动才能收养而不是再拉一个。
+fn record_path() -> PathBuf {
+    runtime_root().join("sidecar.json")
+}
+
+/// 记录的序列化（纯函数，供单测覆盖格式契约）。
+fn record_value(info: &HandshakeInfo) -> String {
+    serde_json::json!({
+        "port": info.port,
+        "pid": info.pid,
+        "started_at": chrono::Utc::now().to_rfc3339(),
+    })
+    .to_string()
+}
+
+/// 记录的解析（纯函数）：格式不符 / 缺字段 / 零端口一律 None。
+fn parse_record(text: &str) -> Option<HandshakeInfo> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let port = v.get("port")?.as_u64()? as u16;
+    let pid = v.get("pid")?.as_u64()? as u32;
+    if port == 0 {
+        return None;
+    }
+    Some(HandshakeInfo { port, pid })
+}
+
+fn write_record(info: &HandshakeInfo) {
+    let _ = std::fs::create_dir_all(runtime_root());
+    let _ = std::fs::write(record_path(), record_value(info));
+}
+
+fn read_record() -> Option<HandshakeInfo> {
+    let text = std::fs::read_to_string(record_path()).ok()?;
+    parse_record(&text)
+}
+
+fn clear_record() {
+    let _ = std::fs::remove_file(record_path());
+}
+
+/// 杀掉收养的实例（不是我们的 child，只有 pid 可用）：Windows 直接 TerminateProcess，
+/// 其它平台 `kill(pid, 9)`。失败只忽略 —— 之后的健康检查仍会把不可用实例判定为死。
+fn kill_orphan(pid: u32) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle != 0 {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+}
+
+/// 丢弃一个实例：kill + wait（若有句柄）+ 清磁盘记录 + 关 Job。
+fn drop_sidecar(proc: SidecarProc) {
+    if let Some(mut child) = proc.child {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        kill_orphan(proc.pid);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if proc.job_handle != 0 {
+            unsafe {
+                use windows_sys::Win32::Foundation::CloseHandle;
+                CloseHandle(proc.job_handle);
+            }
+        }
+    }
+    clear_record();
+}
+
+/// Windows：把 sidecar 进程树绑进 KILL_ON_JOB_CLOSE 的 Job —— kiro2api 无论
+/// 正常退出、崩溃还是被任务管理器杀掉，内核都会自动清掉 sidecar 及其全部
+/// Chromium 子进程。这是「孤儿 sidecar 堆积」的根因修复；绑定失败不阻塞拉起
+/// （仍有磁盘记录 + 收养逻辑兜底）。
+#[cfg(target_os = "windows")]
+fn bind_job_object(child: &Child) -> isize {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job == 0 {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            CloseHandle(job);
+            return 0;
+        }
+        // 必须在 Electron fork 出 gpu/utility/renderer 子进程之前绑入：
+        // Job 里的进程创建的子进程自动继承同一 Job。
+        if AssignProcessToJobObject(job, child.as_raw_handle() as isize) == 0 {
+            CloseHandle(job);
+            return 0;
+        }
+        job
+    }
+}
 
 /// 健康检查：sidecar 的 `/health` 是否 200。
 fn health_check(port: u16) -> bool {
@@ -411,28 +555,109 @@ fn health_check(port: u16) -> bool {
         .unwrap_or(false)
 }
 
-/// 进程还活着就返回端口；死了（或没起过）返回 None 并清掉残留句柄。
+/// 内存里有实例且健康 → 返回端口并确保磁盘记录存在；
+/// 不健康 → 清理（句柄/记录）后返回 None。
 fn live_port_locked(guard: &mut Option<SidecarProc>) -> Option<u16> {
     let proc = guard.as_mut()?;
     if health_check(proc.port) {
+        // 记录是防重复拉起的底线：内存健康但磁盘记录缺失要补上
+        if read_record().is_none() {
+            write_record(&HandshakeInfo { port: proc.port, pid: proc.pid });
+        }
         Some(proc.port)
     } else {
-        let _ = proc.child.kill();
-        let _ = proc.child.wait();
-        *guard = None;
+        let proc = guard.take().unwrap();
+        drop_sidecar(proc);
         None
     }
 }
 
+/// Windows：把一个**已存在**的进程（收养场景）绑进新建 Job。
+/// 收养实例不是本进程 spawn 的，没有 Job 就意味着 shutdown 时只能杀主进程、
+/// Chromium 子进程会泄漏 —— 所以收养时必须补绑。
+#[cfg(target_os = "windows")]
+fn adopt_job_for(pid: u32) -> isize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job == 0 {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            CloseHandle(job);
+            return 0;
+        }
+        let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION, 0, pid);
+        if proc == 0 {
+            CloseHandle(job);
+            return 0;
+        }
+        let assigned = AssignProcessToJobObject(job, proc);
+        CloseHandle(proc);
+        if assigned == 0 {
+            CloseHandle(job);
+            return 0;
+        }
+        job
+    }
+}
+
+/// 尝试收养磁盘记录的健康实例（上一进程崩溃 / 被杀后留下的）。
+/// 收养成功意味着**绝不 spawn 第二个**；记录失效则清掉并重拉。
+fn adopt_existing_locked(guard: &mut Option<SidecarProc>) -> Option<u16> {
+    let record = read_record()?;
+    if health_check(record.port) {
+        // 补绑 Job（Windows）：收养实例同样要随本进程生死，否则 shutdown 杀主
+        // 进程后 Chromium 子进程会泄漏
+        #[cfg(target_os = "windows")]
+        let job_handle = adopt_job_for(record.pid);
+        #[cfg(not(target_os = "windows"))]
+        let job_handle = 0;
+        *guard = Some(SidecarProc {
+            port: record.port,
+            pid: record.pid,
+            child: None,
+            #[cfg(target_os = "windows")]
+            job_handle,
+        });
+        // 记录保留原样（幂等）：此后 kiro2api 再崩溃仍可继续收养同一个实例
+        return Some(record.port);
+    }
+    // 记录失效：端口号没人听了。若进程本体还活着（hang），best-effort 清掉
+    clear_record();
+    kill_orphan(record.pid);
+    None
+}
+
 /// 确保 sidecar 进程在跑，返回本地端口。
 ///
-/// 已在跑且健康 → 直接复用；死了 → 清句柄后重新拉起（崩溃自愈）。
-/// 拉起失败（依赖未安装 / 握手超时）返回人话错误。
+/// 三级查找：内存健康实例 → 磁盘记录收养 → 全新拉起。
+/// 全程持有状态锁，同一进程内不可能并发拉出两个 sidecar；
+/// Job Object（Windows）+ 磁盘记录（跨平台）保证跨重启也不会堆积孤儿。
 pub fn ensure_running() -> Result<u16, String> {
     let mut guard = SIDECAR
         .lock()
         .map_err(|_| "sidecar 状态锁获取失败".to_string())?;
     if let Some(port) = live_port_locked(&mut guard) {
+        return Ok(port);
+    }
+    if let Some(port) = adopt_existing_locked(&mut guard) {
         return Ok(port);
     }
 
@@ -469,6 +694,11 @@ pub fn ensure_running() -> Result<u16, String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("启动 Electron sidecar 失败（{}）: {e}", exe.display()))?;
+
+    // 绑 Job：必须赶在 Electron fork 子进程之前（见 bind_job_object 注释）。
+    // 非 Windows 平台没有 Job 等价物，孤儿兜底靠磁盘记录收养/清理。
+    #[cfg(target_os = "windows")]
+    let job_handle = bind_job_object(&child);
 
     let stdout = child
         .stdout
@@ -513,25 +743,37 @@ pub fn ensure_running() -> Result<u16, String> {
     let Some(info) = handshake else {
         let _ = child.kill();
         let _ = child.wait();
+        #[cfg(target_os = "windows")]
+        {
+            if job_handle != 0 {
+                unsafe {
+                    use windows_sys::Win32::Foundation::CloseHandle;
+                    CloseHandle(job_handle);
+                }
+            }
+        }
         return Err("Electron sidecar 启动超时（30 秒内未完成握手）。请到设置页「出站运行时依赖」重试安装。".to_string());
     };
 
+    write_record(&info);
     *guard = Some(SidecarProc {
         port: info.port,
         pid: info.pid,
-        child,
+        child: Some(child),
+        #[cfg(target_os = "windows")]
+        job_handle,
     });
     Ok(info.port)
 }
 
-/// 应用退出时收尾：终止 sidecar 进程。
+/// 应用退出时收尾：终止 sidecar 进程并清掉磁盘记录。
 pub fn shutdown() {
     if let Ok(mut guard) = SIDECAR.lock() {
-        if let Some(mut proc) = guard.take() {
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
+        if let Some(proc) = guard.take() {
+            drop_sidecar(proc);
         }
     }
+    clear_record();
 }
 
 // ============ 出站转发客户端 ============
@@ -560,11 +802,10 @@ pub fn proxy_fetch(
         .json(payload)
         .send()
         .map_err(|e| {
-            // 连不上多半是进程刚死：清掉句柄，下次请求会自动重新拉起
+            // 连不上多半是进程刚死：清掉句柄与磁盘记录，下次请求会自动重新拉起
             if let Ok(mut guard) = SIDECAR.lock() {
-                if let Some(mut proc) = guard.take() {
-                    let _ = proc.child.kill();
-                    let _ = proc.child.wait();
+                if let Some(proc) = guard.take() {
+                    drop_sidecar(proc);
                 }
             }
             format!("sidecar 通信失败: {e}")
@@ -965,6 +1206,36 @@ mod tests {
         assert_eq!(hs[1]["name"], "Authorization");
     }
 
+    /// 收养判定：健康记录收养、失效记录走重拉。
+    #[test]
+    fn adopt_decision_logic() {
+        let info = HandshakeInfo { port: 52131, pid: 48210 };
+        assert_eq!(
+            adopt_decision(Some(&info), true),
+            AdoptDecision::Adopt(52131),
+            "健康记录必须收养（防重复拉起的关键路径）"
+        );
+        assert_eq!(
+            adopt_decision(Some(&info), false),
+            AdoptDecision::Stale,
+            "健康检查不过 = 记录失效，走重拉"
+        );
+        assert_eq!(adopt_decision(None, true), AdoptDecision::Stale);
+        assert_eq!(adopt_decision(None, false), AdoptDecision::Stale);
+    }
+
+    /// 握手记录的落盘格式：序列化 → 解析往返一致；非法内容一律 None。
+    #[test]
+    fn record_roundtrip() {
+        let info = HandshakeInfo { port: 53610, pid: 3560 };
+        let text = record_value(&info);
+        assert_eq!(parse_record(&text), Some(info));
+        assert_eq!(parse_record("not json"), None);
+        assert_eq!(parse_record("{}"), None);
+        assert_eq!(parse_record("{\"port\":0,\"pid\":1}"), None, "零端口记录无效");
+        assert_eq!(parse_record("{\"port\":53610}"), None, "缺 pid 无效");
+    }
+
     /// 出站头必须与 IDE 真实值一致（MITM 取证，2026-12-03/04）。
     /// 这是集成时的回归护栏：build_responses_headers 修正后跑这里。
     #[test]
@@ -1010,14 +1281,41 @@ mod e2e {
         // 模拟崩溃：杀掉子进程
         {
             let mut guard = SIDECAR.lock().unwrap();
-            if let Some(mut proc) = guard.take() {
-                let _ = proc.child.kill();
-                let _ = proc.child.wait();
+            if let Some(proc) = guard.take() {
+                drop_sidecar(proc);
             }
         }
         let restarted = ensure_running().expect("崩溃后应能重新拉起");
         assert!(health_check(restarted), "重启后健康检查应通过");
         let _ = port;
+    }
+
+    /// 防重复拉起：kiro2api 崩溃重启后（内存态清零、磁盘记录保留），
+    /// ensure_running 必须收养同一个实例而不是 spawn 第二个。
+    #[test]
+    #[ignore]
+    fn e2e_adopt_after_crash_restart() {
+        let port = ensure_running().expect("首次拉起应成功");
+        let record = read_record().expect("拉起后磁盘记录必须存在");
+        assert_eq!(record.port, port, "记录端口与内存态一致");
+
+        // 模拟 kiro2api 崩溃：内存状态凭空消失（正常退出才有 shutdown）
+        {
+            let mut guard = SIDECAR.lock().unwrap();
+            *guard = None;
+        }
+        let adopted = ensure_running().expect("重启后应收养磁盘记录的实例");
+        assert_eq!(adopted, port, "必须收养同一实例（同端口），绝不 spawn 第二个");
+        {
+            let guard = SIDECAR.lock().unwrap();
+            let proc = guard.as_ref().expect("收养后内存态必须就位");
+            assert_eq!(proc.port, port);
+            assert!(proc.child.is_none(), "收养实例没有子进程句柄");
+        }
+
+        // 收尾：正常 shutdown（kill 收养实例 + 清记录）
+        shutdown();
+        assert!(read_record().is_none(), "shutdown 必须清掉磁盘记录");
     }
 }
 
