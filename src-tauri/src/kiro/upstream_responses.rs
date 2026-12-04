@@ -14,7 +14,8 @@
 //!   **不送 `tool_choice`**（上游对部分模型回 `unsupported_parameter`）；
 //! - 历史里的工具往返用 `function_call` / `function_call_output` item，
 //!   声明了工具时上游自动落 Bedrock 的 toolConfig；
-//! - `instructions` 映射 systemPrompt（部分模型未开通；Claude 需要它，失败会显式报错）；
+//! - 系统提示词**不**走 `instructions`（该账户未开通 systemPrompt 字段，实测 400），
+//!   与 IDE 同款并入首条 user 输入；
 //! - `reasoning.effort` 映射 additionalModelRequestFields（不支持该字段的模型显式报错）；
 //! - 图片走 `input_image` 的 data: URL；文档走 `input_file`。
 //!
@@ -48,7 +49,7 @@ pub fn uses_responses_channel(kiro_model: &str) -> bool {
 
 /// 新通道的完整端点 URL。`runtime_url` 以 `/` 结尾（与老路径共用同一配置）。
 pub fn responses_endpoint(runtime_url: &str) -> String {
-    format!("{}{}", runtime_url.trim_end_matches('/'), RUNTIME_RESPONSES_PATH)
+    format!("{}/{}", runtime_url.trim_end_matches('/'), RUNTIME_RESPONSES_PATH)
 }
 
 // ============ 请求构造：Anthropic → Responses ============
@@ -91,6 +92,14 @@ pub fn build_responses_request(
         }));
     }
 
+    // systemPrompt（instructions）字段对该账户未开放：实测回 400
+    // "systemPrompt field is not enabled for this user"（2026-12-04）。与 IDE 同款：
+    // 系统提示词并入首条 user 输入，绝不发送 instructions。
+    let system = super::transform::system_to_text(body.get("system").unwrap_or(&Value::Null));
+    if !system.trim().is_empty() {
+        input.insert(0, json!({ "role": "user", "content": system }));
+    }
+
     let mut request = Map::new();
     request.insert("model".to_string(), json!(kiro_model));
     request.insert("input".to_string(), Value::Array(input));
@@ -98,11 +107,6 @@ pub fn build_responses_request(
     request.insert("origin".to_string(), json!("AI_EDITOR"));
     if let Some(arn) = profile_arn.filter(|arn| !arn.trim().is_empty()) {
         request.insert("profileArn".to_string(), json!(arn));
-    }
-
-    let system = super::transform::system_to_text(body.get("system").unwrap_or(&Value::Null));
-    if !system.trim().is_empty() {
-        request.insert("instructions".to_string(), json!(system));
     }
 
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
@@ -817,24 +821,29 @@ mod tests {
         assert_eq!(built["profileArn"], ARN);
         assert_eq!(built["stream"], true);
         assert_eq!(built["origin"], "AI_EDITOR");
-        assert_eq!(built["instructions"], "be terse");
+        // systemPrompt 字段未对该账户开放：绝不发送 instructions，系统提示词并入首条输入
+        assert!(built.get("instructions").is_none(), "instructions 实测被上游拒绝（systemPrompt 未开通），绝不发送");
         assert_eq!(built["reasoning"]["effort"], "high");
         assert!(built.get("tool_choice").is_none(), "tool_choice 实测被上游拒收，绝不发送");
         assert!(built.get("max_output_tokens").is_none(), "max_output_tokens 实测被上游拒收，绝不发送");
 
         let input = built["input"].as_array().unwrap();
-        assert_eq!(input.len(), 4);
-        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input.len(), 5);
+        // input[0] 是并入的系统提示词（IDE 同款：role user + 纯字符串 content）
         assert_eq!(input[0]["role"], "user");
-        assert_eq!(input[0]["content"][0]["type"], "input_text");
-        assert_eq!(input[1]["type"], "function_call");
-        assert_eq!(input[1]["call_id"], "call_1");
-        assert_eq!(input[1]["name"], "Bash");
-        assert_eq!(serde_json::from_str::<Value>(input[1]["arguments"].as_str().unwrap()).unwrap()["command"], "ls");
-        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[0]["content"], "be terse");
+        assert!(input[0].get("type").is_none(), "系统提示词条目与 IDE 同款，不带 type:message");
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["content"][0]["type"], "input_text");
+        assert_eq!(input[2]["type"], "function_call");
         assert_eq!(input[2]["call_id"], "call_1");
-        assert_eq!(input[2]["output"], "-rw a.txt");
-        assert_eq!(input[3]["content"][0]["text"], "now summarize");
+        assert_eq!(input[2]["name"], "Bash");
+        assert_eq!(serde_json::from_str::<Value>(input[2]["arguments"].as_str().unwrap()).unwrap()["command"], "ls");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[3]["call_id"], "call_1");
+        assert_eq!(input[3]["output"], "-rw a.txt");
+        assert_eq!(input[4]["content"][0]["text"], "now summarize");
 
         let tools = built["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
