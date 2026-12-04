@@ -931,6 +931,49 @@ pub fn k2a_reveal(path: String) -> Result<(), String> {
     crate::reveal_in_file_manager(&target)
 }
 
+// ── Claude 出站依赖（Electron sidecar）────────────────────────────────────
+
+/// 读取出站依赖状态（纯本地：读清单 + 探测目录 + sidecar 健康检查）。
+#[tauri::command]
+pub fn k2a_sidecar_status() -> super::sidecar::SidecarStatusView {
+    super::sidecar::status_view()
+}
+
+/// 启动出站依赖安装：命令**立即返回**（下载 158MB 可能要几分钟，不能把 IPC 通道
+/// 钉住），实际进度与结果走事件 —— `sidecar://progress`（阶段+百分比）、
+/// `sidecar://done`（最终状态）、`sidecar://failed`（原因）。前端据此驱动进度条。
+#[tauri::command]
+pub fn k2a_sidecar_install(app: AppHandle) -> Result<super::sidecar::SidecarStatusView, String> {
+    // 重入守卫放在命令层：后端 install() 内部还有一道 compare_exchange，双保险
+    if super::sidecar::is_installing() {
+        return Err("出站依赖正在安装中，请稍候".to_string());
+    }
+    let handle = app.clone();
+    thread::spawn(move || {
+        let mut last_stage = (String::new(), None);
+        let result = super::sidecar::install(&mut |stage, percent| {
+            // 只在阶段名或百分点变化时发事件，避免刷屏
+            if last_stage.0 != stage || last_stage.1 != percent {
+                last_stage = (stage.to_string(), percent);
+                let _ = handle.emit(
+                    "sidecar://progress",
+                    serde_json::json!({ "stage": stage, "percent": percent }),
+                );
+            }
+        });
+        match result {
+            Ok(()) => {
+                let _ = handle.emit("sidecar://done", &super::sidecar::status_view());
+            }
+            Err(message) => {
+                let _ = handle.emit("sidecar://failed", serde_json::json!({ "message": message }));
+            }
+        }
+    });
+    Ok(super::sidecar::status_view())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

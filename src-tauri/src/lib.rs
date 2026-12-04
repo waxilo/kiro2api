@@ -135,6 +135,8 @@ pub fn run() {
             kiro::k2a_usage,
             kiro::k2a_refresh_token,
             kiro::k2a_reveal,
+            kiro::k2a_sidecar_status,
+            kiro::k2a_sidecar_install,
             kiro::k2a_login_start,
             kiro::k2a_login_cancel,
             kiro::k2a_login_reopen,
@@ -179,6 +181,8 @@ pub fn run() {
                 eprintln!("[app] 退出，正在停止代理");
                 let state = app.state::<KiroProxyState>();
                 let _ = kiro::stop_proxy(&state);
+                // Electron sidecar 是我们的子进程，必须显式终止（不留孤儿进程）
+                kiro::sidecar::shutdown();
             }
             _ => {}
         })

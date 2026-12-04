@@ -22,6 +22,7 @@ import type {
   ProxyAccess,
   ProxyStatus,
   RevealTarget,
+  SidecarStatus,
   UpdateSourceState,
   UsageInfo,
   WorkbuddyImportSummary,
@@ -148,6 +149,15 @@ export const backend = {
    * 读两个默认值：当前选择与全部候选。选项表由后端给，前端不另存一份。
    */
   preferences: () => invoke<PreferencesState>('k2a_preferences_get'),
+
+  // ── Claude 出站依赖（Electron sidecar）────────────────────────────────
+  /** 读出站依赖状态（纯本地：清单 + 目录探测 + sidecar 健康检查）。 */
+  sidecarStatus: () => invoke<SidecarStatus>('k2a_sidecar_status'),
+  /**
+   * 启动安装（下载 → 校验 → 解压 → 自检）。命令立即返回，进度与结果走事件：
+   * `sidecar://progress` / `sidecar://done` / `sidecar://failed`。
+   */
+  sidecarInstall: () => invoke<SidecarStatus>('k2a_sidecar_install'),
   /**
    * 改默认思考级别。返回值是写盘之后的状态，界面直接用它重绘。
    * 已接管的 Codex 模型目录会跟着重写一次（Codex 下次启动生效）。

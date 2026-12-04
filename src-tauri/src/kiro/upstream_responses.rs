@@ -335,9 +335,17 @@ fn anthropic_tool_to_responses(tool: &Value) -> Option<Value> {
 
 // ============ 上游 HTTP ============
 
-/// 新通道的请求头。与 IDE 同形状（2026-12-03 抓 bundle + 直打取证）：
-/// `x-amzn-kiro-origin` / `x-amzn-kiro-profile` / `x-amzn-kiro-attempt` 是老协议
-/// 没有的三件套；`TokenType: SSO_OIDC` 与老协议一致。
+/// 与 Kiro IDE 完全一致的 User-Agent（MITM 网络层取证，2026-12-03）：
+/// `KiroIDE <版本> <64位机器指纹> KAS/<版本> acp-client/kiro-ide`。
+/// 旧实现的裸 `KiroIDE` 是错的（虽然门控不在此处，但保持与 IDE 同形状）。
+pub(crate) const IDE_USER_AGENT: &str = "KiroIDE 1.6.32 787da7ef9c86cb58dc7f6bcd06d86ce8e969b7e15d6a1959cd21c5da0204da45 KAS/0.66.146 acp-client/kiro-ide";
+
+/// 新通道的请求头。与 IDE 完全一致（MITM 网络层完整取证，2026-12-03/04）：
+/// - `x-amzn-kiro-origin` / `x-amzn-kiro-profile` / `x-amzn-kiro-attempt` / `x-amzn-kiro-fallback`
+///   是老协议没有的四件套；
+/// - attempt 格式是 `1;max=3`（**没有 attempt= 前缀**，旧实现的 `attempt=1;max=6` 是错的）；
+/// - optout=true、fallback `0;max=0`（必带）；
+/// - `TokenType: SSO_OIDC` 与老协议一致。
 fn build_responses_headers(auth: &super::auth::Auth, profile_arn: &str) -> Result<reqwest::header::HeaderMap, String> {
     let authorization = auth
         .get_authorization()?
@@ -348,9 +356,10 @@ fn build_responses_headers(auth: &super::auth::Auth, profile_arn: &str) -> Resul
         ("tokentype", "SSO_OIDC"),
         ("content-type", "application/json"),
         ("x-amzn-kiro-origin", "AI_EDITOR"),
-        ("x-amzn-codewhisperer-optout", "false"),
-        ("x-amzn-kiro-attempt", "attempt=1;max=6"),
-        ("user-agent", "KiroIDE"),
+        ("x-amzn-codewhisperer-optout", "true"),
+        ("x-amzn-kiro-attempt", "1;max=3"),
+        ("x-amzn-kiro-fallback", "0;max=0"),
+        ("user-agent", IDE_USER_AGENT),
     ];
     if !profile_arn.trim().is_empty() {
         pairs.push(("x-amzn-kiro-profile", profile_arn));
@@ -361,9 +370,14 @@ fn build_responses_headers(auth: &super::auth::Auth, profile_arn: &str) -> Resul
     Ok(headers)
 }
 
-/// 新通道的 POST：401/403 时与老协议一样先刷一次 token 再重试。
+/// 新通道的 POST：claude 出站**必经 Electron sidecar**（门控在 TLS/h2 传输指纹，
+/// rustls/OpenSSL 直发无论头/body 多一致都是 404，2026-12-04 MITM 定案）；
+/// 依赖未安装/损坏时给出指向设置页的人话错误。401/403 时与老协议一样先刷一次
+/// token 再重试。
+///
+/// `client` 不再直接使用（出站传输层换成 sidecar），保留参数以维持既有调用点形状。
 pub fn responses_post(
-    client: &reqwest::blocking::Client,
+    _client: &reqwest::blocking::Client,
     auth: &super::auth::Auth,
     url: &str,
     body: &Value,
@@ -373,14 +387,25 @@ pub fn responses_post(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let do_post = || {
+    let do_post = || -> Result<reqwest::blocking::Response, String> {
         let headers = build_responses_headers(auth, &profile_arn)?;
-        client
-            .post(url)
-            .headers(headers)
-            .json(body)
-            .send()
-            .map_err(|e| format!("Kiro request failed: {e}"))
+        // HeaderMap → 保序键值对（fetch 载荷形状），Authorization 等都是合法可见字符
+        let pairs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        let payload = super::sidecar::build_fetch_payload(
+            url,
+            &pairs,
+            &serde_json::to_string(body).map_err(|e| format!("序列化请求体失败: {e}"))?,
+        );
+        let port = super::sidecar::ensure_running()?;
+        super::sidecar::proxy_fetch(port, &payload)
     };
     let mut response = do_post()?;
     let status = response.status();

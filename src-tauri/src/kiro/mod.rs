@@ -25,6 +25,7 @@ pub mod openai;
 pub mod responses;
 pub mod server;
 pub mod service;
+pub mod sidecar;
 pub mod transform;
 pub mod upstream_responses;
 

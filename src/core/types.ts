@@ -317,3 +317,23 @@ export interface PreferencesState {
   /** 写进 Codex 模型目录的上下文大小（token）。 */
   contextWindow: PrefChoice<number>;
 }
+
+// ── Claude 出站依赖（Electron sidecar）────────────────────────────────────
+
+/** 依赖安装状态（与 Rust `sidecar::status_view` 的 `state` 字段一一对应）。 */
+export type SidecarState = 'not-installed' | 'installed' | 'needs-upgrade' | 'broken';
+
+/** `k2a_sidecar_status` 的返回。 */
+export interface SidecarStatus {
+  state: SidecarState;
+  currentVersion: string | null;
+  expectedVersion: string;
+  running: boolean;
+  port: number | null;
+}
+
+/** 安装进度（`sidecar://progress` 事件载荷）。percent 为 null 表示该阶段不可量化。 */
+export interface SidecarProgress {
+  stage: string;
+  percent: number | null;
+}

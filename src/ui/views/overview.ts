@@ -13,7 +13,7 @@ import { esc, localTime, money2, percent4, remainingUntil } from '../../core/for
 import type { PrefChoice } from '../../core/types';
 import { ACTION } from '../../state/actions';
 import { isPending, summarizeStatus, type AppState } from '../../state/app-state';
-import { actionAttrs, note, statTile, statusPill, kvList, kv, swapLabel } from '../shared/render';
+import { actionAttrs, note, statTile, statusPill, tonePill, kvList, kv, swapLabel } from '../shared/render';
 import { ICON } from '../shared/icons';
 import type { ViewSpec } from './types';
 
@@ -105,6 +105,49 @@ function prefsCard(state: AppState): string {
             : placeholder
         }
       </div>
+    </div>`;
+}
+
+/**
+ * 出站依赖提示条：Claude 依赖未就绪时出现在指标卡下方，一句话 + 一颗路由按钮。
+ *
+ * 启动时的 toast 是一次性的（会消失），这里是常驻的路由出口 —— 用户随时能找到
+ * 「去哪里装」。装好之后整条消失：它不是分区，是「有一件事待办」的标记。
+ * 按钮统一走 `data-action="goto"` 的既有路由分发，不新增动作。
+ */
+function sidecarHint(state: AppState): string {
+  const sidecar = state.sidecar;
+  if (!sidecar || sidecar.state === 'installed') return '';
+  const copy = {
+    'not-installed': {
+      pill: '未安装',
+      text:
+        'claude 系模型的上游请求需要经 IDE 同款 Electron 运行时转发，该依赖尚未安装 —— ' +
+        '安装完成前 Claude 模型整体不可用，其它模型不受影响。',
+      action: '去安装',
+    },
+    'needs-upgrade': {
+      pill: '需升级',
+      text: `出站运行时依赖当前是 v${sidecar.currentVersion ?? '—'}，需要升级到 v${sidecar.expectedVersion} 后 Claude 模型才可用。`,
+      action: '去升级',
+    },
+    broken: {
+      pill: '已损坏',
+      text: '出站运行时依赖的文件不完整（可能被手动删除），需要重新安装后 Claude 模型才可用。',
+      action: '去修复',
+    },
+  }[sidecar.state];
+  return `
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Claude 可用性</span>
+        ${tonePill('warn', copy.pill)}
+        <span class="card-head-spacer"></span>
+        <button class="small" data-action="goto" data-view="maintenance">
+          ${copy.action}<span class="btn-arrow">${ICON.chevron}</span>
+        </button>
+      </div>
+      ${note(copy.text)}
     </div>`;
 }
 
@@ -258,6 +301,7 @@ export const overviewView: ViewSpec = {
     return `
       ${serviceCard}
       ${tiles}
+      ${sidecarHint(state)}
       <div class="grid-2">
         ${credentialCard}
         ${accessCard}

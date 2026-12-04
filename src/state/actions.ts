@@ -15,6 +15,8 @@ import type {
   ModelsState,
   ProxyStatus,
   RevealTarget,
+  SidecarProgress,
+  SidecarStatus,
   UsageInfo,
 } from '../core/types';
 import { updater } from '../services/updater';
@@ -379,24 +381,27 @@ export function setCodexFilter(query: string): void {
  */
 export async function refresh(): Promise<void> {
   try {
-    const [status, access, models, cachedUsage, prefs] = await Promise.all([
+    const [status, access, models, cachedUsage, prefs, sidecar] = await Promise.all([
       backend.status(),
       backend.access(),
       backend.models(),
       backend.cachedUsage(),
       backend.preferences(),
+      backend.sidecarStatus(),
     ]);
     store.set({
       status,
       access,
       models,
       prefs,
+      sidecar,
       // 缓存只用来**填空白**，绝不覆盖已经拿到的新值：`refresh()` 会被每个动作在收尾时
       // 调用一次，而它读的是磁盘上那一份（可能比内存里的旧）。用 `??` 而不是直接赋值，
       // 语义就变成「首屏没有值时才拿缓存顶上」，不会把刚查回来的额度倒回旧数。
       usage: store.get().usage ?? cachedUsage,
       error: null,
     });
+    announceSidecarHint();
     // 正在看「三方接入」分区时，把两份扫描也带上：它们同样只读本地盘。
     if (store.get().view === 'thirdparty') await loadThirdPartyScans();
     // 账号页同理：扫描结果里带「哪个在用」，状态一变选中标记就可能过期
@@ -647,6 +652,60 @@ async function clearCodex(): Promise<void> {
     feedback.toast(text, removed ? 'info' : 'error');
     if (removed && codexRunning) store.set({ codexRestartPrompt: 'cleared' });
   });
+}
+
+// ── Claude 出站依赖（Electron sidecar）────────────────────────────────────
+
+/** 每个应用会话只提示一次：不是错误，是不该沉默的「Claude 现在用不了」的原因。 */
+let sidecarHintShown = false;
+
+/** 依赖未就绪时给一次启动提示，指路「维护」页；已就绪或已提示过则沉默。 */
+function announceSidecarHint(): void {
+  const { sidecar } = store.get();
+  if (!sidecar || sidecar.state === 'installed' || sidecarHintShown) return;
+  sidecarHintShown = true;
+  feedback.toast(
+    sidecar.state === 'not-installed'
+      ? 'Claude 出站依赖未安装，Claude 模型暂不可用。请到「维护」页的「出站运行时依赖」安装'
+      : sidecar.state === 'needs-upgrade'
+        ? `Claude 出站依赖需要升级到 v${sidecar.expectedVersion}，请到「维护」页更新`
+        : 'Claude 出站依赖已损坏，请到「维护」页的「出站运行时依赖」重新安装',
+    'info',
+  );
+}
+
+/**
+ * 启动出站依赖安装。
+ *
+ * 刻意不走 `run()`：安装是分钟级的下载（158MB），45 秒闸门必然误报「超时」；
+ * 状态由 `sidecarInstalling` 自己承载，进度与结果全部走事件（见 bindBackendEvents），
+ * 按钮的可用性也跟着它走 —— 与 `run()` 的 pending 门控是两套互不干扰的机制。
+ * 后端命令层还有一道重入守卫，这里是给人话提示而不是静默吞掉。
+ */
+async function startSidecarInstall(): Promise<void> {
+  if (store.get().sidecarInstalling) {
+    feedback.toast('正在安装出站依赖，请稍候', 'info');
+    return;
+  }
+  try {
+    store.set({ sidecar: await backend.sidecarInstall(), sidecarInstalling: true, sidecarProgress: null });
+  } catch (error) {
+    store.set({ error: `安装出站依赖失败：${errorText(error)}` });
+  }
+}
+
+/** 依赖状态文案 → 按钮标签：装 / 升 / 修 各有各的动作词。 */
+export function sidecarInstallLabel(state: SidecarStatus): string {
+  switch (state.state) {
+    case 'installed':
+      return '重新安装';
+    case 'needs-upgrade':
+      return '升级依赖';
+    case 'broken':
+      return '修复依赖';
+    default:
+      return '安装依赖';
+  }
 }
 
 /**
@@ -913,6 +972,10 @@ export async function dispatch(action: string, dataset: DOMStringMap): Promise<v
       await reveal(dataset.path as RevealTarget);
       return;
 
+    case 'sidecar-install':
+      await startSidecarInstall();
+      return;
+
     case 'quit':
       await backend.quit();
       return;
@@ -1074,5 +1137,25 @@ export async function bindBackendEvents(): Promise<void> {
     // 由它自己在收尾时出列 —— 这里顺手清掉别人的进行态，会让那颗按钮在查询还没回来时
     // 就先变回可点。
     store.set({ usage: event.payload });
+  });
+
+  // 出站依赖安装：进度 / 成功 / 失败（安装命令立即返回，结果全走事件）
+  await listen<SidecarProgress>('sidecar://progress', (event) => {
+    store.set({ sidecarProgress: event.payload });
+  });
+  await listen<SidecarStatus>('sidecar://done', (event) => {
+    store.set({
+      sidecar: event.payload,
+      sidecarInstalling: false,
+      sidecarProgress: null,
+      error: null,
+    });
+    feedback.toast('出站依赖已安装，Claude 模型可用');
+  });
+  await listen<{ message: string }>('sidecar://failed', (event) => {
+    store.set({ sidecarInstalling: false, sidecarProgress: null });
+    // 提示停 6s：下载失败的原因值得多留一会儿
+    store.set({ error: `出站依赖安装失败：${event.payload.message}` });
+    void refresh();
   });
 }

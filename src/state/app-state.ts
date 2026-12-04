@@ -14,6 +14,8 @@ import type {
   PreferencesState,
   ProxyAccess,
   ProxyStatus,
+  SidecarProgress,
+  SidecarStatus,
   UpdateState,
   UsageInfo,
   WorkbuddyScan,
@@ -181,6 +183,17 @@ export interface AppState {
   loginSitesOpen: boolean;
   /** 等待浏览器确认中的设备授权；null = 没有进行中的登录。 */
   loginSession: LoginSession | null;
+  /**
+   * Claude 出站依赖（Electron sidecar）的状态；null = 首屏还没读到。
+   *
+   * claude-* 模型的上游请求必须经这个 sidecar（TLS 传输指纹门控），依赖未就绪时
+   * claude 请求会带「到设置页安装」的人话错误 —— 这里的状态只负责把它画出来。
+   */
+  sidecar: SidecarStatus | null;
+  /** 依赖安装进行中（由安装命令的启动与结果事件共同驱动，不是 pending 门控）。 */
+  sidecarInstalling: boolean;
+  /** 依赖安装的当前阶段与进度；null = 没有可展示的进度。 */
+  sidecarProgress: SidecarProgress | null;
 }
 
 /** 「三方接入」分区的 tab 标识。接入新的第三方客户端时在这里扩。 */
@@ -246,6 +259,9 @@ export const store = createStore<AppState>({
   loginSession: null,
   codexRestartPrompt: null,
   copiedKind: null,
+  sidecar: null,
+  sidecarInstalling: false,
+  sidecarProgress: null,
 });
 
 /**
