@@ -38,7 +38,7 @@ pub struct PlatformBundle {
     pub binary_rel: &'static str,
 }
 
-/// 平台判定：与发布矩阵一致（windows-x64 / macos-arm64 / macos-x64）。
+/// 平台产物：Electron 官方 macOS 资产名为 `darwin-*`（勿与本项目安装包平台标签 `macos-*` 混淆）。
 pub fn platform_bundle() -> PlatformBundle {
     #[cfg(target_os = "windows")]
     {
@@ -51,7 +51,7 @@ pub fn platform_bundle() -> PlatformBundle {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         PlatformBundle {
-            zip_name: format!("electron-v{}-macos-arm64.zip", ELECTRON_VERSION),
+            zip_name: format!("electron-v{}-darwin-arm64.zip", ELECTRON_VERSION),
             sha256: SHA256_DARWIN_ARM64,
             binary_rel: "Electron.app/Contents/MacOS/Electron",
         }
@@ -59,7 +59,7 @@ pub fn platform_bundle() -> PlatformBundle {
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
         PlatformBundle {
-            zip_name: format!("electron-v{}-macos-x64.zip", ELECTRON_VERSION),
+            zip_name: format!("electron-v{}-darwin-x64.zip", ELECTRON_VERSION),
             sha256: SHA256_DARWIN_X64,
             binary_rel: "Electron.app/Contents/MacOS/Electron",
         }
