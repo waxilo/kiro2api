@@ -309,11 +309,32 @@ app.whenReady().then(() => {
           for (const h of payload.headers || []) {
             try { headers.append(h.name, h.value); } catch (_) {}
           }
-          const upstream = await net.fetch(payload.url, {
-            method: 'POST',
-            headers,
-            body: payload.body,
-          });
+          const FETCH_INIT = { method: 'POST', headers, body: payload.body };
+          // 池化连接可能已被上游空闲超时关闭（AWS ALB 典型 60-300s）：
+          // POST 复用陈旧连接会收到 ERR_CONNECTION_CLOSED，且 Chromium 不会自动重试
+          // 非幂等请求。对这类传输层错误做有限重试（失败连接不会复用，重试必走新连接）。
+          const RETRYABLE = /net::ERR_(CONNECTION_CLOSED|CONNECTION_RESET|EMPTY_RESPONSE|TIMED_OUT)/;
+          let upstream = null;
+          let lastErr = '';
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              upstream = await net.fetch(payload.url, FETCH_INIT);
+              break;
+            } catch (e) {
+              lastErr = String((e && e.message) || e);
+              if (attempt < 3 && RETRYABLE.test(lastErr)) {
+                await new Promise((r) => setTimeout(r, 400 * attempt));
+                continue;
+              }
+              if (!res.headersSent) {
+                res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+                res.end('上游连接中断（' + lastErr + '），已自动重试仍失败，请重试一次。');
+              } else {
+                try { res.end(); } catch (_) {}
+              }
+              return;
+            }
+          }
           const outHeaders = {};
           upstream.headers.forEach((value, name) => {
             if (!SKIP_HEADERS.has(name.toLowerCase())) outHeaders[name] = value;
