@@ -54,7 +54,7 @@ sha2 = "0.10"
 # sidecar 进程树绑定 Job Object 用（KILL_ON_JOB_CLOSE：kiro2api 无论怎么退出都带走 sidecar）。
 # 版本对齐依赖树中已有的 windows-sys，不引入新下载。
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 # macOS/Linux 上清理孤儿 sidecar 用 kill(pid)；已在依赖树，不引入新下载
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 libc = "0.2"
