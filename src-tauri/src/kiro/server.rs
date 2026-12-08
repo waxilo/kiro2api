@@ -2568,6 +2568,15 @@ fn respond_openai_sse_stream_fetch(
                 let status = response.status();
                 let bytes = response.bytes().unwrap_or_default();
                 let text = String::from_utf8_lossy(&bytes).to_string();
+                // 新通道 4xx/5xx 时打请求体结构画像：body_log 只有前 2048 字符，
+                // 分不清「结构性问题 vs 超大请求体」，画像行补上这个盲区
+                // （2026-12-08 Codex 长会话 400 request_body_invalid 事故的定位教训）。
+                if responses_channel && status.as_u16() >= 400 {
+                    diag_log(&format!(
+                        "[openai-stream] upstream_profile status={status} {}",
+                        super::upstream_responses::body_profile(&built)
+                    ));
+                }
                 diag_log(&format!(
                     "[openai-stream] status={status} body={} resp={text}",
                     body_log
@@ -2816,6 +2825,14 @@ fn call_kiro_generate(
     ) {
         let url = super::upstream_responses::responses_endpoint(&config.runtime_url);
         let response = super::upstream_responses::responses_post(client, auth, &url, body)?;
+        // 与流式路径同款：新通道非 2xx 时打请求体结构画像（400 定位盲区补齐）
+        let status = response.status();
+        if status.as_u16() >= 400 {
+            diag_log(&format!(
+                "[responses] upstream_profile status={status} {}",
+                super::upstream_responses::body_profile(body)
+            ));
+        }
         return super::upstream_responses::collect_responses_events(response);
     }
     let response = kiro_post(

@@ -100,6 +100,12 @@ pub fn build_responses_request(
         input.insert(0, json!({ "role": "user", "content": system }));
     }
 
+    // 上游要把 input items 翻译成 Bedrock Converse，toolResult 必须配得上前面的
+    // toolUse。Codex 长会话被压缩 / 中断后，历史里可能出现孤儿 function_call_output
+    // 或重复 call_id —— 任何一种都会被上游判成 request_body_invalid（2026-12-08 事故）。
+    // 发送前把结构修正到不变量成立，见 `sanitize_tool_roundtrips`。
+    sanitize_tool_roundtrips(&mut input);
+
     let mut request = Map::new();
     request.insert("model".to_string(), json!(kiro_model));
     request.insert("input".to_string(), Value::Array(input));
@@ -143,6 +149,138 @@ pub fn build_responses_request(
     );
 
     Ok(Value::Object(request))
+}
+
+/// 工具往返配对审计：把 input items 修正到「每个 function_call_output 都能配上前面的
+/// function_call，且 call_id 唯一」的不变量上。
+///
+/// - 孤儿 output（找不到前置调用：会话压缩 / 中断把调用侧丢了）→ 就地折成一条
+///   user 文本 item，内容按工具结果上限截断保留，注明原 call_id；
+/// - 重复 call_id（同一 id 被多次声明）→ 后出现的调用改写为 `<id>#<序号>`，
+///   其配对 output 同步改写；配对规则是「output 归属最近一个未被消费的同 id 调用」，
+///   与 Codex call→output 按序成对的历史形状一致；
+/// - call_id 缺失的调用补 `call_gen_<n>`，避免空 id 上游必拒。
+fn sanitize_tool_roundtrips(items: &mut Vec<Value>) {
+    use std::collections::VecDeque;
+
+    // raw call_id → 尚未被 output 消费的 concrete id 队列（按出现顺序）
+    let mut pending: HashMap<String, VecDeque<String>> = HashMap::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut synthetic_seq = 0usize;
+    let mut orphans: Vec<(usize, String, String)> = Vec::new();
+
+    for (idx, item) in items.iter_mut().enumerate() {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                let raw = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let concrete = if raw.is_empty() {
+                    synthetic_seq += 1;
+                    format!("call_gen_{synthetic_seq}")
+                } else {
+                    let n = seen.entry(raw.clone()).or_insert(0);
+                    *n += 1;
+                    if *n == 1 {
+                        raw.clone()
+                    } else {
+                        format!("{raw}#{n}")
+                    }
+                };
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("call_id".to_string(), json!(concrete.clone()));
+                }
+                pending.entry(raw).or_default().push_back(concrete);
+            }
+            Some("function_call_output") => {
+                let raw = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let paired = pending.entry(raw.clone()).or_default().pop_front();
+                match paired {
+                    Some(concrete) => {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("call_id".to_string(), json!(concrete));
+                        }
+                    }
+                    None => {
+                        let text = item
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        orphans.push((idx, raw, text));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (idx, raw, text) in orphans {
+        let folded = super::transform::truncate_tool_result_text(&text);
+        items[idx] = json!({
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": format!(
+                    "[历史工具输出 {raw}]（找不到对应的调用记录，可能已被会话压缩丢弃）\n{folded}"
+                ),
+            }],
+        });
+    }
+}
+
+/// 请求体的结构画像：上游回 400（request_body_invalid 等）时打进诊断日志，
+/// 让「结构性问题 vs 超大请求体」在下一次事故现场就能分辨。
+pub fn body_profile(built: &Value) -> String {
+    let bytes = serde_json::to_string(built).map(|s| s.len()).unwrap_or(0);
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut max_item = 0usize;
+    let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut orphans = 0usize;
+    if let Some(items) = built.get("input").and_then(Value::as_array) {
+        for item in items {
+            let kind = item
+                .get("type")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("role").and_then(Value::as_str))
+                .unwrap_or("unknown")
+                .to_string();
+            *counts.entry(kind.clone()).or_insert(0) += 1;
+            max_item = max_item.max(serde_json::to_string(item).map(|s| s.len()).unwrap_or(0));
+            match kind.as_str() {
+                "function_call" => {
+                    let id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
+                    declared.insert(id.to_string());
+                }
+                "function_call_output" => {
+                    let id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
+                    if !declared.contains(id) {
+                        orphans += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let tools = built
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| tools.len())
+        .unwrap_or(0);
+    let mut kinds: Vec<String> = counts.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+    kinds.sort();
+    format!(
+        "bytes={bytes} input_items={} types=[{}] tools={tools} orphan_outputs={orphans} max_item_bytes={max_item}",
+        counts.values().sum::<usize>(),
+        kinds.join(",")
+    )
 }
 
 /// effort 落位：显式写了 effort（哪怕写法不认识）就尊重显式值；显式关思考
@@ -296,8 +434,10 @@ fn anthropic_tool_result_to_function_call_output(block: &Value) -> Option<Value>
 }
 
 /// tool_result 的 content（字符串 / 块数组）→ 纯文本。
+/// 与老路径同一把尺截断（`transform::truncate_tool_result_text`）：
+/// 新通道此前不截断，Codex 长会话的超大工具输出会原样撑爆上游请求体。
 fn tool_result_output_text(content: &Value) -> String {
-    match content {
+    super::transform::truncate_tool_result_text(&match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
             .iter()
@@ -312,7 +452,7 @@ fn tool_result_output_text(content: &Value) -> String {
             .join("\n"),
         Value::Null => String::new(),
         other => serde_json::to_string(other).unwrap_or_default(),
-    }
+    })
 }
 
 /// Anthropic tools → Responses 平铺函数工具。
@@ -893,6 +1033,148 @@ mod tests {
         let body = json!({ "messages": [{ "role": "assistant", "content": "hi" }] });
         let err = build_responses_request(&body, "claude-opus-5.5", Some(ARN)).unwrap_err();
         assert!(err.contains("at least one user message"), "{err}");
+    }
+
+    // ── 工具往返配对审计 ──
+    // 上游把 input items 翻译成 Bedrock Converse，toolResult 必须配得上前面的
+    // toolUse；Codex 长会话压缩/中断后的孤儿 output、重复 call_id 都会稳定触发
+    // 400 request_body_invalid（2026-12-08 事故）。
+
+    /// 孤儿 function_call_output（找不到前置调用）必须折成 user 文本，不能原样下发。
+    #[test]
+    fn orphan_tool_output_is_folded_into_user_text() {
+        let body = json!({
+            "messages": [
+                { "role": "user", "content": "go" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "call_a", "name": "Bash", "input": { "command": "ls" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "call_a", "content": "a.txt" },
+                    // call_a_2 的调用已被会话压缩丢掉，只剩输出 → 孤儿
+                    { "type": "tool_result", "tool_use_id": "call_a_2", "content": "orphan output" },
+                    { "type": "text", "text": "continue" }
+                ]},
+            ],
+        });
+        let built = build_responses_request(&body, "claude-opus-5.5", Some(ARN)).unwrap();
+        let input = built["input"].as_array().unwrap();
+        let outputs: Vec<&Value> = input
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .collect();
+        assert_eq!(outputs.len(), 1, "孤儿 output 不得下发，只留 call_a 的正常配对");
+        assert_eq!(outputs[0]["call_id"], "call_a");
+        // 孤儿内容折成 user 文本且保留
+        let folded = input
+            .iter()
+            .filter_map(|item| item.get("content"))
+            .filter_map(|c| c.as_array())
+            .flatten()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .find(|t| t.contains("orphan output"))
+            .expect("孤儿输出内容必须保留在折叠文本里");
+        assert!(folded.contains("call_a_2"), "折叠文本要注明原 call_id: {folded}");
+    }
+
+    /// 重复 call_id：后出现的调用改写为新 id，并与它的 output 保持配对；
+    /// 第一对保持原样。
+    #[test]
+    fn duplicate_call_ids_are_rewritten_and_paired() {
+        let body = json!({
+            "messages": [
+                { "role": "user", "content": "two turns" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "call_x", "name": "Read", "input": { "path": "1.txt" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "call_x", "content": "first" }
+                ]},
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "call_x", "name": "Read", "input": { "path": "2.txt" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "call_x", "content": "second" }
+                ]},
+            ],
+        });
+        let built = build_responses_request(&body, "claude-opus-5.5", Some(ARN)).unwrap();
+        let input = built["input"].as_array().unwrap();
+        let calls: Vec<String> = input
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+            .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0], calls[1], "重复 call_id 必须改写成不同 id");
+        let outs: Vec<String> = input
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(outs.len(), 2);
+        // 配对关系按出现顺序一一对应：第一对用原 id，第二对用改写 id
+        assert_eq!(calls, outs, "每个调用都要与它的输出按顺序配对");
+        assert!(input.iter().any(|item| {
+            item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                && item.get("call_id").and_then(Value::as_str) == Some("call_x")
+        }), "第一对保留原 id");
+    }
+
+    /// 新通道的 tool_result 文本必须与老路径同尺（6000 字符截断），
+    /// 否则 Codex 长会话的超大工具输出会原样撑爆上游请求。
+    #[test]
+    fn tool_result_text_is_truncated_like_legacy_path() {
+        let huge = "x".repeat(50_000);
+        let body = json!({
+            "messages": [
+                { "role": "user", "content": "read" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "call_big", "name": "Read", "input": { "path": "big" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "call_big", "content": huge }
+                ]},
+            ],
+        });
+        let built = build_responses_request(&body, "claude-opus-5.5", Some(ARN)).unwrap();
+        let output = built["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .unwrap()["output"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(output.chars().count() < 10_000, "必须按 6000 字符截断: len={}", output.chars().count());
+        assert!(output.contains("truncated"), "截断说明要保留");
+    }
+
+    /// 结构画像：400 诊断行的数据源，字段与计数要对得上。
+    #[test]
+    fn body_profile_reports_structure() {
+        let body = json!({
+            "messages": [
+                { "role": "user", "content": "go" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "call_a", "name": "Bash", "input": {} }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "call_a", "content": "ok" }
+                ]},
+            ],
+            "tools": [{ "name": "Bash", "input_schema": { "type": "object" } }],
+        });
+        let built = build_responses_request(&body, "claude-opus-5.5", Some(ARN)).unwrap();
+        let profile = body_profile(&built);
+        assert!(profile.contains("input_items=3"), "{profile}");
+        assert!(profile.contains("types=[function_call:1,function_call_output:1,message:1]"), "{profile}");
+        assert!(profile.contains("tools=1"), "{profile}");
+        assert!(profile.contains("orphan_outputs=0"), "{profile}");
+        assert!(profile.contains("bytes="), "{profile}");
     }
 
     #[test]

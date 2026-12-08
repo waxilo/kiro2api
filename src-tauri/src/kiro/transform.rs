@@ -2013,6 +2013,13 @@ fn truncate_to_limit(text: &str, max: usize) -> String {
     format!("{head}\n\u{2026}[tool result truncated: {count} chars]\u{2026}")
 }
 
+/// 工具结果文本的统一截断入口：老路径（build_kiro_request）与新出站通道
+/// （upstream_responses）共用同一把尺，避免两条出站路径对同一份历史
+/// 产生不同的请求体大小（2026-12-08 Codex 长会话事故的加固项之一）。
+pub(crate) fn truncate_tool_result_text(text: &str) -> String {
+    truncate_to_limit(text, MAX_TOOL_RESULT_TEXT_CHARS)
+}
+
 /// 把 tool_result 的 content 摊平成文本（与 kiro2cli 一致），并按 `MAX_TOOL_RESULT_TEXT_CHARS` 截断。
 fn tool_result_to_text(content: &Value) -> String {
     let text = match content {
