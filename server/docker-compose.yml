@@ -1,0 +1,36 @@
+# 本机 Docker 部署：一个容器 + 一个 SQLite 命名卷，起完即用。
+#
+#   docker compose up -d --build     # 或 npm run up
+#   curl http://127.0.0.1:8787/v1/health
+#
+# 默认只绑 127.0.0.1，供本机/同机反向代理使用；要给其它机器访问，改 APP_BIND_ADDR=0.0.0.0
+# 或在前面套一层网关 / 隧道（公网暴露时请自行加 TLS：池 UUID 是申请绑定入口，masterToken 与
+# 已同意从设备凭据决定能否读到整池令牌，不要在明文 HTTP 上裸奔）。
+services:
+  pool:
+    build: .
+    image: kiro2api-pool:latest
+    container_name: kiro2api-pool
+    restart: unless-stopped
+    environment:
+      - PORT=8787
+      - DB_PATH=/data/pool.sqlite
+    ports:
+      - "${APP_BIND_ADDR:-127.0.0.1}:${APP_PORT:-8787}:8787"
+    volumes:
+      - pool-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  pool-data:

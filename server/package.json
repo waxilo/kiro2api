@@ -1,0 +1,18 @@
+{
+  "name": "kiro2api-pool",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Kiro 账号凭证池：整池存储 + 续签闸 + 续签设备（跨机器共享账号、同一时刻只有一台机器续签）",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js",
+    "up": "docker compose up -d --build",
+    "down": "docker compose down",
+    "logs": "docker compose logs -f"
+  }
+}

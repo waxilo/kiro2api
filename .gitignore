@@ -1,21 +1,25 @@
 # 依赖与构建产物
 node_modules/
 dist/
-src-tauri/target/
+desktop/src-tauri/target/
 
 # 本机 DLP 拦 cargo 网络，手动填充的 vendor 缓存与 cargo 配置（不入库）
-src-tauri/vendor/
-src-tauri/.cargo/
+desktop/src-tauri/vendor/
+desktop/src-tauri/.cargo/
 
 # 签名私钥绝不入库（发布时通过 GitHub Secrets 注入）
 *.key
-src-tauri/tauri.key
+desktop/src-tauri/tauri.key
 
 # 图标生成的中间产物
-src-tauri/icons-src/app-icon-1024.png
+desktop/src-tauri/icons-src/app-icon-1024.png
 
 # Tauri 生成的 ACL schema：每次构建自动重建，官方模板同样不入库
-src-tauri/gen/schemas/
+desktop/src-tauri/gen/schemas/
+
+# 服务端本地数据（SQLite 与容器卷）
+server/data/
+server/.env
 
 # 会话中间产物
 .workbuddy/
