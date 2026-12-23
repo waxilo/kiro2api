@@ -17,6 +17,7 @@ mod window;
 mod workbuddy;
 mod codex;
 mod codex_restart;
+mod trae;
 
 mod accounts;
 mod kiro;
@@ -173,6 +174,9 @@ pub fn run() {
             codex::k2a_codex_list,
             codex::k2a_codex_remove,
             codex_restart::k2a_codex_restart,
+            trae::k2a_trae_scan,
+            trae::k2a_trae_apply,
+            trae::k2a_trae_remove,
             updater_accel::k2a_update_source_get,
             updater_accel::k2a_update_source_set,
             updater_accel::k2a_auto_update_get,

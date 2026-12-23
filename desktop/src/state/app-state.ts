@@ -19,6 +19,7 @@ import type {
   RequestLogEntry,
   SidecarProgress,
   SidecarStatus,
+  TraeScan,
   UpdateState,
   UsageInfo,
   WorkbuddyScan,
@@ -184,6 +185,15 @@ export interface AppState {
   /** 「三方接入」分区 Codex 网格的搜索词。语义与 `workbuddyFilter` 相同。 */
   codexFilter: string;
   /**
+   * 「三方接入」分区的 Trae 扫描结果；null 表示还没扫过（切到 Trae 页签时拉取）。
+   * Trae 的自定义模型存在账号云端，扫描需要读本机 Trae 登录态并发一次云端请求。
+   */
+  traeScan: TraeScan | null;
+  /** Trae 模型网格的勾选状态（模型 id 集合）；null = 用户还没动过，勾选跟随扫描结果。 */
+  traeChecked: string[] | null;
+  /** Trae 网格的搜索词。语义与 `workbuddyFilter` 相同。 */
+  traeFilter: string;
+  /**
    * Codex 配置变更后待确认的重启。Codex（现名 ChatGPT）只在启动时读一次配置，
    * 接入 / 清空之后不重启不生效 —— 弹窗只问「现在重启吗」，值记录这次变更是
    * 「写入」还是「清空」，文案据此区分；null = 没有待确认的重启。
@@ -295,6 +305,9 @@ export const store = createStore<AppState>({
   codexScan: null,
   codexChecked: null,
   codexFilter: '',
+  traeScan: null,
+  traeChecked: null,
+  traeFilter: '',
   loginMethod: 'builder',
   loginStartUrl: '',
   loginRegion: 'us-east-1',

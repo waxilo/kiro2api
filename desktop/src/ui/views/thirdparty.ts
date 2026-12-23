@@ -369,11 +369,123 @@ function countLabel(
 }
 
 /**
- * Trae 面板：Trae 的自定义模型是账号级云端配置，本地 state.vscdb 只是缓存，
- * 启动会被云端覆盖，因此无法像 WorkBuddy / Codex 那样写入本地文件 —— 这里给出
- * 可复制的接入参数与操作步骤，由用户在 Trae 里添加自定义模型。
+ * Trae 面板：Trae 的自定义模型是账号云端配置，由本应用带 Trae 登录态调云端接口管理
+ * （见 Rust 侧 `trae.rs`）。扫描结果是「指向本应用（密钥匹配）」的条目，勾选即
+ * 「在不在 Trae 里」，点「应用」后缺的添加、地址/密钥不同的更新、取消勾选的删除。
+ * 未安装 / 未登录 / 接口失败时给出提示，并保留手动复制配置兜底。
  */
 function traePanel(state: AppState): string {
+  const scan = state.traeScan;
+  if (!scan) {
+    return `<div class="card">${emptyState('正在读取 Trae 配置')}</div>`;
+  }
+  if (!scan.installed) {
+    return `${note(
+      '未找到 Trae（Trae CN / Trae 国际版）。请确认已安装并登录 Trae，切回本页签重试；也可以用手动配置。',
+    )}${traeManualCard(state)}`;
+  }
+  if (!scan.loggedIn) {
+    return `${note(esc(scan.error ?? '请先打开并登录 Trae，再切回本页签重试。'))}${traeManualCard(state)}`;
+  }
+  if (scan.error) {
+    return `${note(esc(scan.error), 'warn')}${traeManualCard(state)}`;
+  }
+  return traeCard(state);
+}
+
+function traeCard(state: AppState): string {
+  const scan = state.traeScan;
+  if (!scan) return '';
+  const importedIds = [...new Set(scan.entries.map((entry) => entry.model))];
+  const importedSet = new Set(importedIds);
+  const rates = state.models?.rates ?? {};
+  const available = (state.models?.models ?? []).filter(isSelectableModel);
+  const availableSet = new Set(available);
+  const universe = [...new Set([...available, ...importedIds])];
+
+  if (!universe.length) {
+    return `
+      <div class="card">
+        <div class="card-head"><span class="card-title">Trae 模型</span></div>
+        ${emptyState('还没有可用模型清单', '先到概览页「可用模型」弹窗同步')}
+      </div>`;
+  }
+
+  const raw = state.traeFilter;
+  const query = raw.trim();
+  const needle = query.toLowerCase();
+  const shown = needle ? universe.filter((id) => id.toLowerCase().includes(needle)) : universe;
+  const checked = new Set(state.traeChecked ?? importedIds);
+  const dirty =
+    [...checked].some((id) => !importedSet.has(id)) || importedIds.some((id) => !checked.has(id));
+  const clear = raw
+    ? `<button class="filter-clear" type="button" data-action="clear-trae-filter"` +
+      ` data-refocus="trae-filter" aria-label="清空搜索" title="清空搜索">×</button>`
+    : '';
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Trae 模型</span>
+        <span class="card-head-spacer"></span>
+        ${countChip(countLabel(universe.length, shown.length, query, importedIds.length))}
+        <button class="small" type="button" data-action="trae-reset"` +
+        `${dirty ? '' : ' disabled'} title="放弃未应用的勾选，恢复当前配置">恢复</button>
+        <button class="small" type="button" data-action="trae-remove"` +
+        `${importedIds.length ? actionAttrs(state, ACTION.traeRemove) : ' disabled'}>取消接入</button>
+        <button class="small primary" type="button" data-action="trae-apply"` +
+        `${dirty ? actionAttrs(state, ACTION.traeApply) : ' disabled'}>应用</button>
+      </div>
+      <div class="filter-bar">
+        ${renderEnglishField({
+          id: 'trae-filter',
+          value: raw,
+          placeholder: '搜索模型名',
+          className: 'filter-input',
+        })}
+        ${clear}
+      </div>
+      <div class="model-card-list">
+        ${
+          shown.length
+            ? shown
+                .map((model) =>
+                  traeCardItem(
+                    model,
+                    checked.has(model),
+                    availableSet.has(model),
+                    rates[model],
+                  ),
+                )
+                .join('')
+            : `<div class="model-card-empty">没有匹配「${esc(query)}」的模型，换个关键词试试</div>`
+        }
+      </div>
+      <div class="wb-hint">勾选写入 Trae 的自定义模型，取消勾选移除，点「应用」一次生效；写入使用当前代理地址与密钥（API 格式 OpenAI Chat Completions）。Trae 的模型配置存在账号云端，同一账号换设备登录也能看到；本应用代理需在运行中（Trae 添加时会校验连通性）。Trae 模型接口非官方，升级后若失效请用手动配置。</div>
+    </div>`;
+}
+
+/** Trae 模型卡：整卡一颗按钮，勾选即「在 Trae 里」。 */
+function traeCardItem(
+  model: string,
+  checked: boolean,
+  known: boolean,
+  rate: number | undefined,
+): string {
+  const pill = checked && !known ? tonePill('off', '不在模型列表') : '';
+  return (
+    `<button class="model-card${checked ? ' is-checked' : ''}" type="button"` +
+    ` data-action="trae-toggle" data-model="${esc(model)}"` +
+    ` aria-pressed="${checked}">` +
+    `<span class="model-card-name" title="${esc(model)}">${esc(model)}</span>` +
+    rateLabel(rate) +
+    pill +
+    `</button>`
+  );
+}
+
+/** 手动配置兜底：未安装 / 未登录 / 云端接口失败时给可复制的地址、密钥与模型清单。 */
+function traeManualCard(state: AppState): string {
   const access = state.access;
   const base = (access?.openaiBaseUrl ?? '').replace(/\/+$/, '');
   const endpoint = base ? `${base}/chat/completions` : '';
@@ -408,7 +520,7 @@ function traePanel(state: AppState): string {
   return `
     <div class="card">
       <div class="card-head">
-        <span class="card-title">Trae 自定义模型</span>
+        <span class="card-title">手动配置</span>
         <span class="card-head-spacer"></span>
         <span class="card-sub">OpenAI Chat Completions</span>
       </div>
@@ -422,7 +534,7 @@ function traePanel(state: AppState): string {
     </div>`;
 }
 
-/** Trae 面板的模型卡：点击复制模型 ID（与可用模型弹窗同款）。 */
+/** 手动配置卡里的模型卡：点击复制模型 ID（与可用模型弹窗同款）。 */
 function traeModelCard(model: string, rate: number | undefined): string {
   return (
     `<button class="model-card" type="button" data-action="copy-model"` +

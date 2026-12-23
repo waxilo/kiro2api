@@ -288,6 +288,24 @@ export interface CodexImportSummary {
   codexRunning: boolean;
 }
 
+/** 一条 Trae 里指向本应用的自定义模型（账号云端配置，按模型密钥认出）。 */
+export interface TraeEntry {
+  /** Trae 里的模型 ID（model_name）。 */
+  model: string;
+  /** Trae 侧的数字条目 ID（更新 / 删除时用）。 */
+  remoteId: number;
+  /** Trae 里配置的请求地址。 */
+  baseUrl: string;
+}
+
+/** `k2a_trae_scan` 的返回。未安装 / 未登录 / 接口失败不作为命令错误，就地放在 error 里。 */
+export interface TraeScan {
+  installed: boolean;
+  loggedIn: boolean;
+  entries: TraeEntry[];
+  error: string | null;
+}
+
 /** `k2a_codex_remove` 的结果。 */
 export interface CodexRemoveResult {
   /** 是否确有改动（指向其它服务的配置一概不动）。 */

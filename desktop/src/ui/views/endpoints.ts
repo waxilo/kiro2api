@@ -20,7 +20,7 @@ import { copyKindNeedsKey } from '../../core/ipc';
 import type { CopyKind } from '../../core/types';
 import { ACTION } from '../../state/actions';
 import { isBlocking, isPending, type AppState } from '../../state/app-state';
-import { actionAttrs, kv, kvList, mono, statusPill, swapLabel } from '../shared/render';
+import { actionAttrs, emptyState, kv, kvList, mono, rateLabel, statusPill, swapLabel } from '../shared/render';
 import { ICON } from '../shared/icons';
 import type { ViewSpec } from './types';
 
@@ -151,8 +151,37 @@ export const endpointsView: ViewSpec = {
         </div>
       </div>`;
 
+    // 可用模型：卡片直接放这一页，点击复制模型 ID（与三方接入/可用模型弹窗同款卡片），
+    // 省得为复制一个模型名来回切页面
+    const models = (state.models?.models ?? []).filter((id) => id.trim() !== 'auto');
+    const rates = state.models?.rates ?? {};
+    const modelsCard = `
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">可用模型</span>
+          <span class="card-head-spacer"></span>
+          <span class="card-sub">${models.length} 个</span>
+        </div>
+        ${
+          models.length
+            ? `<div class="model-card-list">${models
+                .map(
+                  (model) =>
+                    `<button class="model-card" type="button" data-action="copy-model"` +
+                    ` data-model="${esc(model)}" title="点击复制「${esc(model)}」">` +
+                    `<span class="model-card-name" title="${esc(model)}">${esc(model)}</span>` +
+                    rateLabel(rates[model]) +
+                    `</button>`,
+                )
+                .join('')}</div>`
+            : emptyState('还没有可用模型清单', '先到概览页「可用模型」弹窗同步')
+        }
+        <div class="wb-hint">点击模型卡片复制模型 ID。</div>
+      </div>`;
+
     return `
       ${credentialCard}
-      ${protoCard}`;
+      ${protoCard}
+      ${modelsCard}`;
   },
 };

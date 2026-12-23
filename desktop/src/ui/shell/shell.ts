@@ -27,6 +27,7 @@ import {
   setLoginField,
   setModelFilter,
   setPoolBindUuid,
+  setTraeFilter,
   setWorkbuddyFilter,
   useFeedback,
 } from '../../state/actions';
@@ -313,6 +314,7 @@ function bindEvents(container: HTMLElement): void {
   bindEnglishFields(container, (id, next) => {
     if (id === 'workbuddy-filter') setWorkbuddyFilter(next);
     else if (id === 'codex-filter') setCodexFilter(next);
+    else if (id === 'trae-filter') setTraeFilter(next);
     else setModelFilter(next);
   });
 

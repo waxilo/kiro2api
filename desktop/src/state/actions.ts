@@ -64,6 +64,8 @@ export const ACTION = {
   codexApply: '应用 Codex 变更',
   codexRemove: '取消 Codex 接入',
   codexRestart: '重启 Codex 应用',
+  traeApply: '应用 Trae 变更',
+  traeRemove: '取消 Trae 接入',
   setDefaults: '更新默认值',
   login: '发起登录',
   selectAccount: '切换账号',
@@ -245,7 +247,13 @@ export function pickLoginSite(startUrl: string, region: string): void {
 
 /** 同时拉 WorkBuddy 与 Codex 的扫描（都是纯本地读盘）。单个失败不影响另一个。 */
 function loadThirdPartyScans(): Promise<void> {
-  return Promise.all([loadWorkbuddyScan(), loadCodexScan()]).then(() => undefined);
+  const tasks = [loadWorkbuddyScan(), loadCodexScan()];
+  // Trae 扫描要读本机登录态并发一次云端请求：只在停在 Trae 页签且还没扫过时顺手补一次，
+  // 之后的刷新由切页签与接入动作自己触发，避免每个动作收尾都多打一次网络请求。
+  if (store.get().thirdPartyTab === 'trae' && store.get().traeScan === null) {
+    tasks.push(loadTraeScan());
+  }
+  return Promise.all(tasks).then(() => undefined);
 }
 
 /**
@@ -270,6 +278,20 @@ async function loadCodexScan(): Promise<void> {
   } catch (error) {
     store.set({ error: errorText(error) });
   }
+}
+
+/** 扫描 Trae 云端配置里指向本应用的模型。失败只写 `error`，不打断界面。 */
+async function loadTraeScan(): Promise<void> {
+  try {
+    store.set({ traeScan: await backend.traeScan() });
+  } catch (error) {
+    store.set({ error: errorText(error) });
+  }
+}
+
+/** Trae 扫描里已接入的模型 id（去重）。 */
+function traeIds(): string[] {
+  return [...new Set((store.get().traeScan?.entries ?? []).map((entry) => entry.model))];
 }
 
 /**
@@ -766,6 +788,11 @@ export function setCodexFilter(query: string): void {
   store.set({ codexFilter: asciiOnly(query) });
 }
 
+/** 更新 Trae 网格的搜索词。语义与 `setWorkbuddyFilter` 相同。 */
+export function setTraeFilter(query: string): void {
+  store.set({ traeFilter: asciiOnly(query) });
+}
+
 /**
  * 拉取首屏所需的本地状态。失败只记进 `error`，不清空已有数据。
  *
@@ -1233,6 +1260,8 @@ export async function dispatch(action: string, dataset: DOMStringMap): Promise<v
     case 'thirdparty-tab': {
       const tab = dataset.tab as ThirdPartyTab | undefined;
       if (tab) store.set({ thirdPartyTab: tab });
+      // Trae 的模型配置在账号云端：每次切到它的页签都重扫一遍
+      if (tab === 'trae') void loadTraeScan();
       return;
     }
 
@@ -1360,6 +1389,50 @@ export async function dispatch(action: string, dataset: DOMStringMap): Promise<v
 
     case 'codex-remove':
       await clearCodex();
+      return;
+
+    case 'trae-toggle': {
+      const model = dataset.model ?? '';
+      if (!model) return;
+      const current = store.get().traeChecked ?? traeIds();
+      const next = current.includes(model)
+        ? current.filter((item) => item !== model)
+        : [...current, model];
+      const imported = traeIds();
+      const same = next.length === imported.length && next.every((id) => imported.includes(id));
+      store.set({ traeChecked: same ? null : next });
+      return;
+    }
+
+    case 'clear-trae-filter':
+      setTraeFilter('');
+      return;
+
+    case 'trae-reset':
+      store.set({ traeChecked: null });
+      return;
+
+    case 'trae-apply': {
+      const checked = store.get().traeChecked;
+      if (!checked) return;
+      await run(ACTION.traeApply, async () => {
+        const scan = await backend.traeApply(checked);
+        store.set({ traeChecked: null, traeScan: scan });
+        feedback.toast('Trae 已与勾选一致');
+      });
+      return;
+    }
+
+    case 'trae-remove':
+      await run(ACTION.traeRemove, async () => {
+        const before = traeIds().length;
+        const scan = await backend.traeRemove();
+        store.set({ traeChecked: null, traeScan: scan });
+        feedback.toast(
+          before ? `已取消 Trae 接入：移除 ${before} 个模型` : 'Trae 里没有指向本应用的模型',
+          before ? 'info' : 'error',
+        );
+      });
       return;
 
     case 'codex-restart-confirm':

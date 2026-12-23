@@ -26,6 +26,7 @@ import type {
   RequestLogEntry,
   RevealTarget,
   SidecarStatus,
+  TraeScan,
   UpdateSourceState,
   UsageInfo,
   UsageMode,
@@ -174,6 +175,14 @@ export const backend = {
    * Codex 只在启动时读一次配置，接入 / 清空后的变更要重启才生效。
    */
   codexRestart: () => invoke<CodexRestartResult>('k2a_codex_restart'),
+
+  // ── Trae 接入管理 ──────────────────────────────────────────────────────
+  /** 扫描 Trae 云端配置里指向本应用（密钥匹配）的自定义模型（会读本机 Trae 登录态并发一次请求）。 */
+  traeScan: () => invoke<TraeScan>('k2a_trae_scan'),
+  /** 让 Trae 里的本应用模型与传入清单一致：缺的添加、地址/密钥不同的更新、未勾选的删除。 */
+  traeApply: (models: string[]) => invoke<TraeScan>('k2a_trae_apply', { models }),
+  /** 取消 Trae 接入：删除 Trae 里全部指向本应用的自定义模型。 */
+  traeRemove: () => invoke<TraeScan>('k2a_trae_remove'),
 
   // ── 更新下载源 ────────────────────────────────────────────────────────
   /**
