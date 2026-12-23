@@ -50,23 +50,26 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: ./src-tauri -> target
+          workspaces: desktop/src-tauri -> target
 
       - name: Install frontend dependencies
+        working-directory: desktop
         run: npm ci
 
       # 测试只在一个平台跑一次，避免矩阵重复；构建在全部平台执行
       - name: Frontend type check
         if: matrix.name == 'macos-x64'
+        working-directory: desktop
         run: npx tsc --noEmit
 
       - name: Rust tests
         if: matrix.name == 'macos-x64'
-        working-directory: src-tauri
+        working-directory: desktop/src-tauri
         run: cargo test
 
       - name: Build Tauri app
         # CI 无签名私钥，临时关闭 updater 产物以避免签名失败；Release 工作流才生成并签名
+        working-directory: desktop
         run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.args }}
 
       - name: Upload artifacts
@@ -74,6 +77,6 @@ jobs:
         with:
           name: kiro2api-${{ matrix.name }}
           # macOS 交叉编译产物落在 target/<triple>/release/bundle/
-          path: src-tauri/target/**/release/bundle/**
+          path: desktop/src-tauri/target/**/release/bundle/**
           if-no-files-found: error
           retention-days: 14

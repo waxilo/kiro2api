@@ -61,9 +61,10 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: ./src-tauri -> target
+          workspaces: desktop/src-tauri -> target
 
       - name: Install frontend dependencies
+        working-directory: desktop
         run: npm ci
 
       - name: Build Tauri app（含更新包与签名）
@@ -74,13 +75,14 @@ jobs:
         # ⚠️ `--` 不能省：npm 会把 `--target` 当成自己的配置项吃掉（只留个 warn），
         # 实际执行的是 `tauri build aarch64-apple-darwin` —— triple 成了位置参数，
         # 一路传给 cargo build 报 `unexpected argument`。Windows 的 args 是空串才没暴露。
+        working-directory: desktop
         run: npm run tauri build -- ${{ matrix.args }}
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: src-tauri/target/**/release/bundle/**
+          path: desktop/src-tauri/target/**/release/bundle/**
           if-no-files-found: error
 
   publish:
