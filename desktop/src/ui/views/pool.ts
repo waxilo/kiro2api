@@ -155,11 +155,11 @@ function serverCard(state: AppState): string {
       <div class="card-head">
         <span class="card-title">云池服务</span>
         <span class="card-head-spacer"></span>
-        <span class="card-sub">本地 Docker 部署 · 见仓库 server/README.md</span>
+        <span class="card-sub">远程域名请求 · 服务端见仓库 server/</span>
       </div>
       <label class="field is-row">
         <span>默认服务地址</span>
-        <input id="pool-server-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:8787"
+        <input id="pool-server-url" type="text" spellcheck="false" placeholder="https://kiro-pool.sloan.dpdns.org"
                value="${esc(serverInputValue(state))}" />
       </label>
       <div class="btn-row card-actions">
@@ -167,11 +167,12 @@ function serverCard(state: AppState): string {
                 ${actionAttrs(state, ACTION.poolSaveServer)}>保存地址</button>
       </div>
       ${note(
-        '新建 / 绑定云池时默认使用这里的服务地址（已绑定的池各自记住自己的服务地址，不受修改影响）。' +
+        '新建 / 绑定云池时默认走远端域名 <code>https://kiro-pool.sloan.dpdns.org</code>（与 WorkBuddy 助手同一套' +
+          '网关域名模式，服务端仍在仓库 <code>server/</code>，容器接入共享网关 <code>gw_default</code> 后按 Host 转发；' +
+          '远程请求一律走 HTTPS 域名，不依赖本机回环地址）。已绑定的池各自记住自己的服务地址，不受修改影响；' +
+          '本机调试可自行改成 <code>http://127.0.0.1:8787</code>。' +
           '未绑定云池的账号由本机自己续签；池里的账号只在主设备那台机器续签并上传云端，从设备只拉取。' +
-          '在仓库 <code>server/</code> 目录执行 <code>docker compose up -d --build</code> 即可本机起服务（默认 ' +
-          '<code>http://127.0.0.1:8787</code>）。跨机器使用需要把服务放到其它机器能访问到的地址，' +
-          '公网暴露时请套 HTTPS —— 池 UUID 与设备凭据一起决定能不能读到整池令牌。',
+          '池 UUID 与设备凭据一起决定能不能读到整池令牌。',
       )}
     </div>`;
 }

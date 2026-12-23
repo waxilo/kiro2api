@@ -193,8 +193,12 @@ WorkBuddy 的自定义模型清单（`~/.workbuddy/models.json`）、取消选�
   只从 ping 的 pong 取最新令牌；主设备池则负责续签并把新令牌上传回对应池。从设备池的账号也不能删除。
 - 旧版单池 `pool.json` 与 `accounts/cloud/<key 哈希>/` 目录会在启动时自动迁移到多池结构（无需手工处理）。
 
-服务端本地 Docker 部署：在 `server/` 下 `docker compose up -d --build`，默认
-`http://127.0.0.1:8787`；公网使用请套 HTTPS（`masterToken` 与已同意从设备的凭据决定能否读到整池令牌）。
+服务端部署与远端域名：在 `server/` 下 `docker compose up -d --build`，容器接入共享网关 `gw_default`，
+由网关按 Host 以远程域名提供（默认 `https://kiro-pool.sloan.dpdns.org`，路由 `gw/conf.d/kiro-pool.conf`）。
+桌面端「云池服务」的默认服务地址就是该远端域名，所有 ping / 上传 / 管理请求都走 HTTPS 域名远程请求，
+不再默认本机地址；旧配置里的默认 `http://127.0.0.1:8787` 会自动升到远端域名（已绑定的池保留各自地址）。
+本机直连调试可自行改回 `http://127.0.0.1:8787`（容器仍在 127.0.0.1:8787 暴露调试端口）。
+`masterToken` 与已同意从设备的凭据决定能否读到整池令牌，公网入口请始终走 HTTPS。
 
 ---
 

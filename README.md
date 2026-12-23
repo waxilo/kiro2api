@@ -67,10 +67,11 @@ kiro2api/
 ### 快速开始
 
 ```bash
-# 1) 起服务端（本机 Docker）
+# 1) 起服务端（Docker，容器接入共享网关网络 gw_default，经网关按 Host 以远程域名提供服务）
 cd server
 docker compose up -d --build
-curl http://127.0.0.1:8787/v1/health
+curl https://kiro-pool.sloan.dpdns.org/v1/health   # 远程入口（网关转发到 kiro2api-pool:8787）
+# 无网关时：本机调试用 http://127.0.0.1:8787；或先 `docker network create gw_default`
 
 # 2) 桌面端
 cd ../desktop
@@ -78,12 +79,14 @@ npm ci
 npm run tauri dev      # 或 npm run tauri build
 ```
 
-然后在桌面端进入「云池」分区：默认服务地址 `http://127.0.0.1:8787`。第一台设备上传账号创建云池
+服务端在共享网关的域名是 `https://kiro-pool.sloan.dpdns.org`（与 WorkBuddy 助手同一套远端池网关模式，
+路由写 `gw/conf.d/kiro-pool.conf`，容器内端口 8787）。然后在桌面端进入「云池」分区：默认服务地址即该**远端域名**
+（不再默认本机回环；历史配置里的旧默认 `http://127.0.0.1:8787` 会自动升到远端域名，已绑定的池保留各自地址）。第一台设备上传账号创建云池
 （成为该池主设备，左侧会多出「云端管理」），把池 UUID 发给其它设备；其它设备输入 UUID 点「申请绑定」，
 再回主设备的「云端管理」里同意即可。同一台设备可重复创建 / 绑定多个池，按池卡片分别 ping / 解绑 / 删除。
 
 > 池 UUID 只是申请绑定的入口；读取整池令牌需要主设备的 `masterToken` 或已被同意的从设备凭据。
-> 跨机器或公网使用时请把服务放在 HTTPS 后面。
+> 客户端默认通过 HTTPS 域名远程请求云池；本机回环地址只作调试 / 自建反向代理入口。
 
 ## 多账号调度：先用积分多的（优雅切换 / 强制切换）
 

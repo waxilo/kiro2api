@@ -43,6 +43,13 @@
 //!
 //! 配置在 `数据目录/pool.json`（旧版单池扁平结构会在启动时自动折算进 `pools[0]`）；
 //! 后台每 2 分钟 ping 一轮（逐池），也可在云池页手动「立即 ping」。
+//!
+//! ## 远程域名访问
+//!
+//! 云池是**远端服务**：客户端默认服务地址是编译期常量 `https://kiro-pool.sloan.dpdns.org`
+//! （与 workbuddy 助手的远端池同一套网关域名模式，容器接入共享网关 `gw_default`，不再默认
+//! 本机回环 `http://127.0.0.1:8787`）。旧配置里遗留的内置默认回环地址会在加载时升级成远端
+//! 域名，已绑定的池保留各自 `serverUrl`；本机直连调试仍可手动填回环地址。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -64,7 +71,12 @@ use crate::kiro::service;
 use crate::paths;
 use crate::prefs;
 
-pub(crate) const DEFAULT_SERVER: &str = "http://127.0.0.1:8787";
+/// 远程云池地址（与 workbuddy 助手同一套远端池模式：客户端编译期常量指向网关域名，
+/// 不是本机回环地址）。容器连上共享网关 `gw_default`，网关注册 `kiro-pool.sloan.dpdns.org`
+/// → `kiro2api-pool:8787`；本机直连调试仍可改回 `http://127.0.0.1:8787`。
+pub(crate) const DEFAULT_SERVER: &str = "https://kiro-pool.sloan.dpdns.org";
+/// 旧版内置默认地址：只用于把历史配置里的默认值升级成远端域名（已绑定的池保留各自地址）。
+const LEGACY_DEFAULT_SERVER: &str = "http://127.0.0.1:8787";
 const TOKEN_FILE: &str = "kiro-auth-token.json";
 const META_FILE: &str = "account.json";
 /// 后台 ping 间隔与首轮延迟：首轮避开启动时那波模型 / 凭据刷新。
@@ -346,6 +358,17 @@ fn load_raw() -> PoolConfig {
     }
 }
 
+/// 补齐 / 升级「默认服务地址」：空值用远端域名；仍是旧版内置回环默认值的也升到远端域名。
+/// 已存在的池绑定各自的 `server_url` 不动（它们指向的池只在原服务端存在）。
+fn normalize_default_server(cfg: &mut PoolConfig) -> bool {
+    let cur = cfg.server_url.trim();
+    if cur.is_empty() || cur == LEGACY_DEFAULT_SERVER {
+        cfg.server_url = DEFAULT_SERVER.to_string();
+        return true;
+    }
+    false
+}
+
 fn load_config() -> PoolConfig {
     let mut cfg = load_raw();
     let mut dirty = false;
@@ -357,8 +380,7 @@ fn load_config() -> PoolConfig {
         cfg.device_name = detect_device_name();
         dirty = true;
     }
-    if cfg.server_url.trim().is_empty() {
-        cfg.server_url = DEFAULT_SERVER.to_string();
+    if normalize_default_server(&mut cfg) {
         dirty = true;
     }
     for pool in &mut cfg.pools {
@@ -2074,6 +2096,29 @@ mod tests {
     }
 
     #[test]
+    fn default_server_is_remote_domain_and_legacy_loopback_is_upgraded() {
+        assert_eq!(DEFAULT_SERVER, "https://kiro-pool.sloan.dpdns.org");
+        assert!(normalize_base(DEFAULT_SERVER).is_ok());
+        let mut cfg = PoolConfig::default();
+        assert_eq!(cfg.server_url, DEFAULT_SERVER);
+
+        // 旧版内置回环默认值升级为远端域名
+        cfg.server_url = LEGACY_DEFAULT_SERVER.to_string();
+        assert!(normalize_default_server(&mut cfg));
+        assert_eq!(cfg.server_url, DEFAULT_SERVER);
+
+        // 空值补远端域名
+        cfg.server_url = String::new();
+        assert!(normalize_default_server(&mut cfg));
+        assert_eq!(cfg.server_url, DEFAULT_SERVER);
+
+        // 用户显式填写的其它地址保持不动
+        cfg.server_url = "http://10.0.0.2:8787".to_string();
+        assert!(!normalize_default_server(&mut cfg));
+        assert_eq!(cfg.server_url, "http://10.0.0.2:8787");
+    }
+
+    #[test]
     fn key_hash_is_stable_and_short() {
         let a = key_hash("alice@example.com");
         assert_eq!(a, key_hash("alice@example.com"));
@@ -2152,7 +2197,8 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.pools.len(), 1);
         let pool = &cfg.pools[0];
-        assert_eq!(pool.server_url, "http://127.0.0.1:8787");
+        // 缺失的字段按新默认补齐：云池服务地址默认是远端域名
+        assert_eq!(pool.server_url, DEFAULT_SERVER);
         assert!(!pool.pending);
         assert_eq!(pool.master_name, None);
         assert_eq!(pool.remark, "");
