@@ -52,6 +52,8 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
+          # 前端工程已迁入 desktop/，setup-node 默认在仓库根找 lock，必须显式指定
+          cache-dependency-path: desktop/package-lock.json
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
