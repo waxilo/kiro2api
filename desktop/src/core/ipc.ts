@@ -97,6 +97,9 @@ export const backend = {
   /** 主设备：把本机新登录的账号添加到指定的主设备池。 */
   addPoolItems: (uuid: string, accountIds: string[]) =>
     invoke<PoolStatus>('k2a_pool_add_items', { uuid, accountIds }),
+  /** 从设备：把本机「登录的账号」上传到主设备的云池（冲突时报错，不迁移本地凭据）。 */
+  contributePoolItems: (uuid: string, accountIds: string[]) =>
+    invoke<PoolStatus>('k2a_pool_contribute_items', { uuid, accountIds }),
 
   // ── 设备码登录（凭据写进 kiro2api 自有目录，不碰 Kiro IDE / CLI 的登录）────
   /** 发起登录并打开浏览器；结果走事件 `login://done` / `login://failed`。 */

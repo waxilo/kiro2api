@@ -69,6 +69,7 @@ export const ACTION = {
   removeAccount: '移除账号',
   identifyAccount: '识别账号',
   poolUpload: '上传到云池',
+  poolContribute: '上传账号到云池',
   poolBind: '绑定云池',
   poolSync: 'ping 云池',
   poolUnbind: '解绑云池',
@@ -115,6 +116,7 @@ const ACTION_SCOPE: Record<string, Scope> = {
   // 云池里：上传 / 绑定 / 解绑会改本机绑定关系，按改配置排队；
   // ping 只拉一次最新 token 并落盘凭据，和「刷新凭据」同类，不占用全局门控
   [ACTION.poolUpload]: 'global',
+  [ACTION.poolContribute]: 'global',
   [ACTION.poolBind]: 'global',
   [ACTION.poolUnbind]: 'global',
   [ACTION.poolDelete]: 'global',
@@ -390,6 +392,14 @@ export function selectedPoolUploadIds(state: AppState): string[] {
   return uploadableAccounts(state).map((account) => account.id);
 }
 
+/** 从设备上传到某池：当前勾选的账号 id（null 或换池时 = 默认全选）。 */
+export function selectedPoolContributeIds(state: AppState, uuid: string): string[] {
+  if (state.poolContributeUuid === uuid && state.poolContributeSelected !== null) {
+    return state.poolContributeSelected;
+  }
+  return uploadableAccounts(state).map((account) => account.id);
+}
+
 /** 云端管理页里勾选的「要添加到云池」的账号 id（null = 默认全选）。 */
 export function selectedCloudAddIds(state: AppState): string[] {
   if (state.cloudAddSelected !== null) return state.cloudAddSelected;
@@ -405,6 +415,14 @@ export function togglePoolUploadAccount(id: string): void {
   if (current.has(id)) current.delete(id);
   else current.add(id);
   store.set({ poolUploadSelected: [...current], poolConfirmDelete: null });
+}
+
+export function togglePoolContributeAccount(uuid: string, id: string): void {
+  const state = store.get();
+  const current = new Set(selectedPoolContributeIds(state, uuid));
+  if (current.has(id)) current.delete(id);
+  else current.add(id);
+  store.set({ poolContributeUuid: uuid, poolContributeSelected: [...current] });
 }
 
 export function toggleCloudAddAccount(id: string): void {
@@ -461,6 +479,22 @@ export async function uploadToPool(): Promise<void> {
     store.set({ poolUploadSelected: null });
     await loadAccounts();
     feedback.toast(created ? `云池已创建（本机为主设备）：${created.uuid}` : '云池已创建');
+  });
+}
+
+/** 从设备：把勾选的本机登录账号上传到主设备的云池（上传后由主设备统一续签）。 */
+export async function uploadToSlavePool(uuid: string): Promise<void> {
+  const ids = selectedPoolContributeIds(store.get(), uuid);
+  if (!ids.length) {
+    feedback.toast('请先勾选要上传的登录账号', 'error');
+    return;
+  }
+  await run(ACTION.poolContribute, async () => {
+    const next = await backend.contributePoolItems(uuid, ids);
+    applyPool(next);
+    store.set({ poolContributeUuid: null, poolContributeSelected: null });
+    await loadAccounts();
+    feedback.toast(`已上传 ${ids.length} 个账号到云池`);
   });
 }
 
@@ -1436,6 +1470,19 @@ export async function dispatch(action: string, dataset: DOMStringMap): Promise<v
     case 'pool-toggle-account': {
       const id = dataset.id;
       if (id) togglePoolUploadAccount(id);
+      return;
+    }
+
+    case 'pool-contribute-toggle': {
+      const uuid = dataset.uuid;
+      const id = dataset.id;
+      if (uuid && id) togglePoolContributeAccount(uuid, id);
+      return;
+    }
+
+    case 'pool-contribute': {
+      const uuid = dataset.uuid;
+      if (uuid) await uploadToSlavePool(uuid);
       return;
     }
 

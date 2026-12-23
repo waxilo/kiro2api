@@ -79,6 +79,9 @@ export interface AppState {
   poolBindUuid: string;
   /** 上传到云池时勾选的账号 id；null = 默认全选可上传的登录账号。 */
   poolUploadSelected: string[] | null;
+  /** 从设备上传到主设备云池：当前操作的池 uuid 与勾选的账号 id（null = 默认全选）。 */
+  poolContributeUuid: string | null;
+  poolContributeSelected: string[] | null;
   /** 「删除云池」的二次确认目标（池 uuid）；null = 没有待确认的删除。 */
   poolConfirmDelete: string | null;
   /** 云端管理当前选中的主设备池 uuid；null = 还没选 / 没有主设备池。 */
@@ -267,6 +270,8 @@ export const store = createStore<AppState>({
   pool: null,
   poolBindUuid: '',
   poolUploadSelected: null,
+  poolContributeUuid: null,
+  poolContributeSelected: null,
   poolConfirmDelete: null,
   cloudPoolUuid: null,
   cloudDevices: null,

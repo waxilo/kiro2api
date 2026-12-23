@@ -695,36 +695,34 @@ export function markItemsInvalid(db, uuid, rawItems, actor, at) {
 }
 
 /**
- * 已同意从设备提交条目：只放行「覆盖已标不可用的令牌，且新令牌和它不一样」。
+ * 已同意从设备提交条目：允许**新增**账号，或覆盖「已标不可用且令牌不同」的条目。
  *
- * 其它情况（新增账号、改普通条目、重传同一条坏令牌）一律拒绝（`forbidden`）——
- * 账号增删仍归主设备。
+ * 已存在且仍有效的条目一律拒绝（整批 `conflict`，返回冲突的 key 列表）——
+ * 主设备手上的有效令牌不能被从设备顶掉。账号删除仍归主设备。
  */
-export function overwriteInvalidItems(db, uuid, rawItems, actor, at) {
+export function contributeItems(db, uuid, rawItems, actor, at) {
   const pool = readPoolRow(db, uuid);
   if (!pool) return { kind: 'gone' };
   const items = normalizeItems(rawItems);
   if (!items.length) return { kind: 'empty' };
+  const select = db.prepare('SELECT invalid_hash FROM pool_items WHERE pool_uuid = ? AND item_key = ?');
+  const conflicts = [];
+  for (const item of items) {
+    const row = select.get(uuid, item.key);
+    if (!row) continue; // 新 key：允许插入
+    const hash = itemTokenHash(item);
+    const healable = Boolean(row.invalid_hash) && Boolean(hash) && hash !== row.invalid_hash;
+    if (!healable) conflicts.push(item.key);
+  }
+  if (conflicts.length) return { kind: 'conflict', keys: conflicts };
+
   let version = Number(pool.version);
-  let forbidden = false;
   withTransaction(db, () => {
-    const select = db.prepare(
-      'SELECT invalid_hash FROM pool_items WHERE pool_uuid = ? AND item_key = ?'
-    );
-    for (const item of items) {
-      const row = select.get(uuid, item.key);
-      const hash = itemTokenHash(item);
-      if (!row || !row.invalid_hash || !hash || hash === row.invalid_hash) {
-        forbidden = true;
-        return;
-      }
-    }
     insertItems(db, uuid, items);
     version += 1;
     db.prepare('UPDATE pools SET version = ?, updated_at = ? WHERE uuid = ?').run(version, at, uuid);
   });
-  if (forbidden) return { kind: 'forbidden' };
-  logEvent(db, uuid, 'items_overwritten', actor, `${items.length} 项`, at);
+  logEvent(db, uuid, 'items_contributed', actor, `${items.length} 项`, at);
   return { kind: 'ok', version, count: items.length };
 }
 
@@ -905,10 +903,12 @@ export async function handle(request, env) {
     const r =
       access.kind === 'master'
         ? addItems(db, uuid, body.items, actor, at)
-        : overwriteInvalidItems(db, uuid, body.items, actor, at);
+        : contributeItems(db, uuid, body.items, actor, at);
     if (r.kind === 'gone') return json({ error: 'gone', now: at }, 404);
     if (r.kind === 'empty') return json({ error: 'bad_item' }, 400);
-    if (r.kind === 'forbidden') return json({ error: 'master_required', now: at }, 401);
+    if (r.kind === 'conflict') {
+      return json({ error: 'item_conflict', keys: r.keys, now: at }, 409);
+    }
     return json({ ok: true, version: r.version, count: r.count, now: at });
   }
 

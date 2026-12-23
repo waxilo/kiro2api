@@ -14,7 +14,8 @@
   重新申请绑定也是 401（主设备要放行需在管理里「重新同意」）。
 - **续签只在主设备做**：Kiro 的 `refreshToken` 是单链轮换（刷一次换新，上游只认最新那条）。
   主设备（桌面端）在本地续签池里的账号，续签成功后把新令牌 upsert 回
-  `POST /v1/pool/:uuid/items`；从设备不续签、不上传，只定时 `ping` 取回整池**最新 token 列表**。
+  `POST /v1/pool/:uuid/items`；从设备不续签、不上传续签令牌，只定时 `ping` 取回整池**最新 token 列表**（
+  已同意的从设备可把本机 kiro2api 登录账号上传进池：服务端允许新增条目，上传后由主设备统一续签）。
   这样多台机器不会各刷一次把彼此的链顶死。
 - **令牌不可用标记（401）**：任一客户端（主设备或已同意从设备）用池里的令牌打上游收到 401，
   就调 `POST /v1/pool/:uuid/items/invalid` 把这条令牌标成不可用（服务端只存哈希，报告里带
@@ -89,7 +90,7 @@ HTTPS 网关 / 隧道，不要在明文 HTTP 上直接暴露到公网。
 | POST | `/v1/pool/:uuid/devices/:deviceId/approve` | master | 同意（或恢复）一个从设备 |
 | POST | `/v1/pool/:uuid/devices/:deviceId/remove` | master | 移除从设备（其 ping 从此 401） |
 | POST | `/v1/pool/:uuid/devices/:deviceId/remark` | master | 给设备写备注 `{ "remark": "张三的 MacBook" }`（空串 = 清空） |
-| POST | `/v1/pool/:uuid/items` | master / 已同意从设备（仅覆盖不可用条目） | 添加 / 更新云端账号（upsert）；主设备续签后的新令牌也用它上传；从设备只在「条目已标不可用且新令牌不同」时被放行 |
+| POST | `/v1/pool/:uuid/items` | master / 已同意从设备 | 添加 / 更新云端账号（upsert）；主设备任意增改；从设备可新增账号，或覆盖「已标不可用且新令牌不同」的条目，其它已存在条目返回 `409 item_conflict`（整批拒绝） |
 | POST | `/v1/pool/:uuid/items/invalid` | master / 已同意从设备 | 上报 `{ items: [{ key, access_token }] }`：把该令牌标为不可用（只存哈希；当前令牌已变则忽略） |
 | POST | `/v1/pool/:uuid/items/remove` | master | 删除云端账号（按 `keys`） |
 
@@ -103,6 +104,7 @@ HTTPS 网关 / 隧道，不要在明文 HTTP 上直接暴露到公网。
 | 401 | `device_removed` | 从设备已被主设备移除（ping / join 都会是它） |
 | 401 | `device_not_registered` | 从设备还没 join 过 |
 | 401 | `master_required` | 管理接口 / 删池仅主设备可调 |
+| 409 | `item_conflict` | 从设备上传的条目与池内已有有效账号冲突（`keys` 列出冲突 key），整批未写入 |
 | 404 | `gone` | 池不存在 / 已被删 |
 | 404 | `device_not_found` | 管理接口点名的从设备不存在 |
 

@@ -11,7 +11,12 @@
 // （仅主设备池可见）。
 import { esc } from '../../core/format';
 import type { AccountInfo, PoolInfo } from '../../core/types';
-import { ACTION, selectedPoolUploadIds, uploadableAccounts } from '../../state/actions';
+import {
+  ACTION,
+  selectedPoolContributeIds,
+  selectedPoolUploadIds,
+  uploadableAccounts,
+} from '../../state/actions';
 import type { AppState } from '../../state/app-state';
 import { ICON } from '../shared/icons';
 import { actionAttrs, kv, kvList, mono, note, tonePill } from '../shared/render';
@@ -22,10 +27,16 @@ function formatMs(ms: number | null): string {
   return new Date(ms).toLocaleString();
 }
 
-function pickRow(account: AccountInfo, checked: boolean): string {
+function pickRow(
+  account: AccountInfo,
+  checked: boolean,
+  action = 'pool-toggle-account',
+  uuid?: string,
+): string {
+  const poolAttr = uuid ? ` data-uuid="${esc(uuid)}"` : '';
   return `
     <button class="pool-pick${checked ? ' is-checked' : ''}" type="button"
-            data-action="pool-toggle-account" data-id="${esc(account.id)}"
+            data-action="${action}" data-id="${esc(account.id)}"${poolAttr}
             aria-pressed="${checked}">
       <span class="pool-check">${ICON.check}</span>
       <span class="pool-pick-text">
@@ -104,7 +115,38 @@ function poolCard(state: AppState, pool: PoolInfo): string {
       </div>
       ${kvList(rows)}
       <div class="btn-row card-actions">${actions}</div>
+      ${isMaster || pool.pending ? '' : contributeBlock(state, pool)}
       ${foot ? note(foot) : ''}
+    </div>`;
+}
+
+/** 从设备池（已同意）：把本机「登录的账号」上传到主设备的该云池。 */
+function contributeBlock(state: AppState, pool: PoolInfo): string {
+  const candidates = uploadableAccounts(state);
+  const selected = new Set(selectedPoolContributeIds(state, pool.uuid));
+  const picks = candidates.length
+    ? `<div class="pool-pick-list">${candidates
+        .map((account) => pickRow(account, selected.has(account.id), 'pool-contribute-toggle', pool.uuid))
+        .join('')}</div>`
+    : note(
+        state.accounts
+          ? '没有可上传的登录账号，请先到「账号」页登录。'
+          : '正在扫描本机的账号…',
+      );
+
+  return `
+    <div class="pool-contribute">
+      <div class="cloud-section-head">
+        <span>上传本机登录账号到该云池</span>
+        <span class="cloud-count">${selected.size}/${candidates.length}</span>
+      </div>
+      ${picks}
+      <div class="btn-row card-actions">
+        <button class="primary" data-action="pool-contribute" data-uuid="${esc(pool.uuid)}"
+                ${actionAttrs(state, ACTION.poolContribute)}${candidates.length ? '' : ' disabled'}>
+          上传到该云池${selected.size ? `（${selected.size} 个）` : ''}
+        </button>
+      </div>
     </div>`;
 }
 

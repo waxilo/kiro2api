@@ -1292,3 +1292,10 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
     grid-column: 2;
   }
 }
+
+/* 云池卡片里的「从设备上传本机登录账号」区块 */
+.pool-contribute {
+  display: grid;
+  gap: var(--s-xs);
+  margin-top: var(--s-md);
+}

@@ -10,6 +10,8 @@
 //! * **从设备**（绑定里没有 `masterToken`）：输入池 `uuid` 申请（`POST /v1/pool/:uuid/join`）
 //!   → 等主设备同意（`pending`）→ 同意后凭 `x-pool-device: <device_id>` ping；被移除后
 //!   ping 返回 `401 device_removed`，本机自动解除该池绑定并清掉该池的云端账号。
+//!   已同意的从设备也可以把本机「登录的账号」上传到该池（`contribute_items`）：服务端允许
+//!   新增条目或覆盖已标不可用的坏条目，上传后本机账号迁入该池云端目录，由主设备统一续签。
 //! * 同一台设备可以同时是池 A 的主设备、池 B 的从设备，甚至创建 / 绑定多个池；
 //!   各池账号都汇总到本机「账号」页（`cloud:<池 tag>:<key 哈希>`），但**角色按池判断**：
 //!   主设备池的账号由本机续签并上传，从设备池的账号只从 ping 拉取、绝不本地续签。
@@ -22,7 +24,7 @@
 //!   本机续签**（保活 / 代理循环 / 手动刷新走同一套 `accounts::refresh`）；续签成功后
 //!   立刻把新令牌 upsert 回该池的 `POST /v1/pool/:uuid/items`（见 `publish_cloud_refresh`）。
 //!   同一身份在每个池里只有这一台机器在轮换 refreshToken，不会互相顶掉。
-//! * **从设备池**：不续签、不上传，只定时 `ping` 服务端取该池最新 token 列表落盘
+//! * **从设备池**：不续签（也不上传续签令牌），只定时 `ping` 服务端取该池最新 token 列表落盘
 //!   （`kiro::auth::Auth::cloud_renewal_locked` 与 `accounts::refresh_candidate` 拦着）。
 //!
 //! 服务端不碰上游：`ping` 只读返回池里最新的条目（主设备续签上传后的结果）。ping 带回的
@@ -37,8 +39,8 @@
 //!
 //! * **主设备**看到不可用标记：本地已是更新的令牌（和云端标坏的那条不同）就直接上传覆盖，
 //!   否则用 refreshToken 续签（续签成功照常上传新令牌）；
-//! * **从设备**只有在本机令牌与云端标坏的那条不同时才可直接上传覆盖（服务端只为这一种
-//!   场景放行从设备的 `POST /items`），否则等主设备续签；
+//! * **从设备**只有在本机令牌与云端标坏的那条不同时才可直接上传覆盖（服务端对从设备的
+//!   `POST /items` 放行新增与这一种覆盖场景），否则等主设备续签；
 //! * 任何客户端上传一条**不一样**的令牌都会覆盖并清掉不可用标记；重传同一条坏令牌不会。
 //!
 //! 配置在 `数据目录/pool.json`（旧版单池扁平结构会在启动时自动折算进 `pools[0]`）；
@@ -1281,6 +1283,18 @@ fn item_from_local(
     Ok(item)
 }
 
+/// 只有本应用「登录的账号」可以上传：桌面端 / kiro-cli 凭据归各自程序管理，
+/// 云池账号已经是云端副本，都不允许再上传。
+fn ensure_uploadable_source(source: AccountSource) -> Result<(), String> {
+    if source != AccountSource::Login {
+        return Err(
+            "只有「登录的账号」可以上传到云池（桌面端与 kiro-cli 账号由各自程序管理凭据）"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// 只允许上传「登录的账号」：桌面端 / kiro-cli 的凭据归各自程序管理。
 fn prepare_upload(account_ids: &[String]) -> Result<PreparedUpload, String> {
     if account_ids.is_empty() {
@@ -1300,12 +1314,7 @@ fn prepare_upload(account_ids: &[String]) -> Result<PreparedUpload, String> {
             .iter()
             .find(|account| &account.id == id)
             .ok_or_else(|| format!("账号不存在或已失效：{id}"))?;
-        if info.source != AccountSource::Login {
-            return Err(
-                "只有「登录的账号」可以上传到云池（桌面端与 kiro-cli 账号由各自程序管理凭据）"
-                    .to_string(),
-            );
-        }
+        ensure_uploadable_source(info.source)?;
         let item = item_from_local(info, &identities)?;
         let key = item_key(&item).ok_or_else(|| "无法推导账号标识".to_string())?;
         moves.push((id.clone(), PathBuf::from(&info.path), key));
@@ -1959,6 +1968,72 @@ pub(crate) fn add_items(uuid: String, account_ids: Vec<String>) -> Result<PoolSt
     Ok(status())
 }
 
+/// 从设备上传本机登录账号的前置校验：只允许已同意（非 pending）的从设备池。
+/// 返回 `(base_url, device_id)`。
+fn contribute_target(cfg: &PoolConfig, uuid: &str) -> Result<(String, String), String> {
+    let Some(binding) = cfg.pool(uuid) else {
+        return Err("尚未绑定该云池".to_string());
+    };
+    if binding.is_master() {
+        return Err("主设备请在「云端管理」里添加账号".to_string());
+    }
+    if binding.pending {
+        return Err("等待主设备同意后才能上传账号".to_string());
+    }
+    if !valid_device_id(&cfg.device_id) {
+        return Err("本机设备标识无效，无法上传账号".to_string());
+    }
+    let base = normalize_base(&binding.server_url)?;
+    Ok((base, cfg.device_id.clone()))
+}
+
+/// 从设备上传失败的文案：409 冲突给出具体账号，其它走通用错误。
+fn contribute_failure(resp: &ApiResp) -> String {
+    if resp.status == 409 && resp.body.get("error").and_then(Value::as_str) == Some("item_conflict") {
+        let keys: Vec<&str> = resp
+            .body
+            .get("keys")
+            .and_then(Value::as_array)
+            .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let detail = if keys.is_empty() {
+            String::new()
+        } else {
+            format!("：{}", keys.join("、"))
+        };
+        return format!("云池里已有同名账号且令牌不同，未上传{detail}");
+    }
+    api_error("上传账号到云池", resp)
+}
+
+/// 从设备：把本机「登录的账号」上传到主设备的云池。
+///
+/// 服务端允许已同意从设备新增账号（或覆盖已标不可用的坏条目），已存在且有效的同名
+/// 条目返回 409。上传成功后把本地登录目录迁入该池的云端目录（本机不再单独续签），
+/// 随后 ping 一次同步整池账号；之后由主设备统一续签并上传。
+pub(crate) fn contribute_items(uuid: String, account_ids: Vec<String>) -> Result<PoolStatus, String> {
+    let cfg = load_config();
+    let (base, device_id) = contribute_target(&cfg, &uuid)?;
+    let prep = prepare_upload(&account_ids)?;
+    let actor = device_actor(&cfg);
+    let body = json!({ "items": prep.items, "actor": actor });
+    let resp = request(
+        "POST",
+        &format!("{base}/v1/pool/{uuid}/items"),
+        &actor,
+        &[("x-pool-device", device_id.as_str())],
+        Some(&body),
+    )?;
+    if resp.status != 200 {
+        return Err(contribute_failure(&resp));
+    }
+    apply_local_moves(&prep.items, &prep.moves, &uuid);
+    if let Err(error) = ping_one(&uuid) {
+        crate::diag::log(&format!("[pool] 上传账号后的 ping 失败：{error}"));
+    }
+    Ok(status())
+}
+
 /// 主设备：从指定池里删除一个账号（按 key），同时清掉本机该池的对应目录。
 /// 从设备的账号删除请求在 `accounts::remove` 里就会被拒；这里再守一道。
 pub(crate) fn remove_item(uuid: &str, key: &str) -> Result<Option<String>, String> {
@@ -2132,6 +2207,23 @@ pub async fn k2a_pool_add_items(
     let result = tauri::async_runtime::spawn_blocking(move || add_items(uuid, account_ids))
         .await
         .map_err(|e| format!("添加云端账号任务失败：{e}"))?;
+    if result.is_ok() {
+        service::restart_proxy_if_running(&app);
+        service::spawn_startup_refresh();
+        let _ = app.emit("accounts://refreshed", 1u32);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn k2a_pool_contribute_items(
+    app: tauri::AppHandle,
+    uuid: String,
+    account_ids: Vec<String>,
+) -> Result<PoolStatus, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || contribute_items(uuid, account_ids))
+        .await
+        .map_err(|e| format!("上传账号到云池任务失败：{e}"))?;
     if result.is_ok() {
         service::restart_proxy_if_running(&app);
         service::spawn_startup_refresh();
@@ -2473,5 +2565,62 @@ mod tests {
         assert!(item["token"].get("cachePath").is_none());
         assert_eq!(item["registration"]["clientId"], "cid");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contribute_target_only_allows_approved_slave_pool() {
+        let uuid = "3f2c1a9e-7b4d-4c1e-9a2b-0123456789ab";
+        let mut cfg = PoolConfig::default();
+        assert!(contribute_target(&cfg, uuid).unwrap_err().contains("尚未绑定"));
+
+        let binding = PoolBinding {
+            uuid: uuid.to_string(),
+            server_url: DEFAULT_SERVER.to_string(),
+            pending: true,
+            ..Default::default()
+        };
+        cfg.pools.push(binding);
+        assert!(contribute_target(&cfg, uuid).unwrap_err().contains("等待主设备同意"));
+
+        // 主设备池不走从设备上传入口
+        cfg.pools[0].pending = false;
+        cfg.pools[0].master_token = Some("mt".to_string());
+        assert!(contribute_target(&cfg, uuid).unwrap_err().contains("主设备"));
+
+        // 已同意的从设备池但本机 device_id 非法 → 拒绝
+        cfg.pools[0].master_token = None;
+        cfg.device_id = "bad id".to_string();
+        assert!(contribute_target(&cfg, uuid).unwrap_err().contains("设备标识"));
+
+        cfg.device_id = "dev-b".to_string();
+        let (base, device) = contribute_target(&cfg, uuid).unwrap();
+        assert_eq!(base, DEFAULT_SERVER);
+        assert_eq!(device, "dev-b");
+    }
+
+    #[test]
+    fn contribute_failure_maps_conflict_with_keys() {
+        let conflict = ApiResp {
+            status: 409,
+            body: json!({ "error": "item_conflict", "keys": ["alice@example.com", "bob@corp.example"] }),
+        };
+        let message = contribute_failure(&conflict);
+        assert!(message.contains("同名账号"));
+        assert!(message.contains("alice@example.com"));
+        assert!(message.contains("bob@corp.example"));
+
+        let denied = ApiResp {
+            status: 401,
+            body: json!({ "error": "device_removed" }),
+        };
+        assert!(contribute_failure(&denied).contains("HTTP 401"));
+    }
+
+    #[test]
+    fn only_login_accounts_are_uploadable() {
+        assert!(ensure_uploadable_source(AccountSource::Login).is_ok());
+        for source in [AccountSource::Cli, AccountSource::Desktop, AccountSource::Cloud] {
+            assert!(ensure_uploadable_source(source).is_err());
+        }
     }
 }

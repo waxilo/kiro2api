@@ -19,7 +19,7 @@ import {
   normalizeItem,
   normalizeRemark,
   normalizeRemove,
-  overwriteInvalidItems,
+  contributeItems,
   pingPool,
   removeDevice,
   removeItems,
@@ -502,11 +502,11 @@ test('HTTP: 主设备管理账号增删；非主设备 401 master_required；删
   await call(env, 'POST', `/v1/pool/${uuid}/devices/dev-1/approve`, {}, master);
   const device = { 'x-pool-device': 'dev-1' };
 
-  // 从设备尝试管理：一律 401 master_required
-  assert.equal(
-    (await call(env, 'POST', `/v1/pool/${uuid}/items`, { items: [idcItem()] }, device)).body.error,
-    'master_required'
-  );
+  // 从设备不能覆盖主设备手上的有效条目（409 冲突），管理接口仍 401
+  const conflict = await call(env, 'POST', `/v1/pool/${uuid}/items`, { items: [renewedSocial('AT-X')] }, device);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error, 'item_conflict');
+  assert.deepEqual(conflict.body.keys, ['alice@example.com']);
   assert.equal(
     (await call(env, 'POST', `/v1/pool/${uuid}/items/remove`, { keys: ['alice@example.com'] }, device)).status,
     401
@@ -797,41 +797,99 @@ test('markItemsInvalid: 只存哈希、只标当前那条令牌、过期报告�
   );
 });
 
-test('overwriteInvalidItems: 从设备只能用不同令牌覆盖已标不可用的条目', () => {
+test('contributeItems: 从设备可新增账号或覆盖不可用条目；冲突整批拒绝', () => {
   const db = freshDb();
   const { uuid } = createPool(db, [socialItem(), idcItem()], 'tester', T0);
   markItemsInvalid(db, uuid, [{ key: 'alice@example.com', access_token: 'AT-1' }], 'dev-b', T0 + 1000);
 
-  // 同一条坏令牌 / 没标不可用的条目 / 不存在的 key / 新增 → 一律 forbidden
-  assert.equal(overwriteInvalidItems(db, uuid, [socialItem()], 'dev-b', T0 + 2000).kind, 'forbidden');
-  assert.equal(overwriteInvalidItems(db, uuid, [idcItem()], 'dev-b', T0 + 2000).kind, 'forbidden');
-  assert.equal(
-    overwriteInvalidItems(db, uuid, [{ ...renewedSocial('AT-2'), key: 'new-key' }], 'dev-b', T0 + 2000).kind,
-    'forbidden'
-  );
-  // 混进一条不符合的 → 整批拒绝，什么都不改
-  const mixed = overwriteInvalidItems(
+  // 新 key → 允许插入
+  const added = contributeItems(
     db,
     uuid,
-    [renewedSocial('AT-2'), idcItem()],
+    [{ ...renewedSocial('AT-9'), key: 'new@example.com' }],
     'dev-b',
     T0 + 2000
   );
-  assert.equal(mixed.kind, 'forbidden');
-  assert.equal(fetchPool(db, uuid, 't', T0).items.find((i) => i.key === 'alice@example.com').invalid, true);
+  assert.equal(added.kind, 'ok');
+  assert.equal(added.count, 1);
+  assert.equal(added.version, 2);
+  assert.equal(fetchPool(db, uuid, 't', T0).items.find((i) => i.key === 'new@example.com').access_token, 'AT-9');
 
-  // 不同令牌 → 覆盖成功并清标记
-  const ok = overwriteInvalidItems(db, uuid, [renewedSocial('AT-2')], 'dev-b', T0 + 3000);
+  // 已存在的有效条目（idc）/ 同一条坏令牌 → conflict
+  assert.deepEqual(
+    contributeItems(db, uuid, [idcItem()], 'dev-b', T0 + 2500).keys,
+    ['bob@corp.example']
+  );
+  assert.deepEqual(
+    contributeItems(db, uuid, [socialItem()], 'dev-b', T0 + 2500).keys,
+    ['alice@example.com']
+  );
+
+  // 混合批次（新 key + 冲突 key）→ 整批拒绝，新 key 也不写入
+  const mixed = contributeItems(
+    db,
+    uuid,
+    [{ ...renewedSocial('AT-8'), key: 'mix@example.com' }, idcItem()],
+    'dev-b',
+    T0 + 2600
+  );
+  assert.equal(mixed.kind, 'conflict');
+  assert.deepEqual(mixed.keys, ['bob@corp.example']);
+  assert.equal(fetchPool(db, uuid, 't', T0).items.find((i) => i.key === 'mix@example.com'), undefined);
+
+  // 不同令牌覆盖坏条目 → 成功并清标记
+  const ok = contributeItems(db, uuid, [renewedSocial('AT-2')], 'dev-b', T0 + 3000);
   assert.equal(ok.kind, 'ok');
-  assert.equal(ok.version, 2);
+  assert.equal(ok.version, 3);
   const healed = fetchPool(db, uuid, 't', T0).items.find((i) => i.key === 'alice@example.com');
   assert.equal(healed.access_token, 'AT-2');
   assert.equal(healed.invalid, false);
-  // 已恢复的条目再让从设备改 → forbidden
+  // 已恢复的条目再让从设备改 → conflict
   assert.equal(
-    overwriteInvalidItems(db, uuid, [renewedSocial('AT-3')], 'dev-b', T0 + 4000).kind,
-    'forbidden'
+    contributeItems(db, uuid, [renewedSocial('AT-3')], 'dev-b', T0 + 4000).kind,
+    'conflict'
   );
+});
+
+test('HTTP: 从设备新增 / 覆盖 / 冲突；待审批与已移除设备 401', async () => {
+  const env = freshEnv();
+  const created = await call(env, 'POST', '/v1/pool', {
+    deviceId: 'master-1',
+    deviceName: '主 Mac',
+    items: [socialItem()],
+  });
+  const uuid = created.body.uuid;
+  const master = { 'x-pool-master': created.body.masterToken };
+  const devB = { 'x-pool-device': 'dev-b' };
+  const devC = { 'x-pool-device': 'dev-c' };
+  await call(env, 'POST', `/v1/pool/${uuid}/join`, { deviceId: 'dev-b', deviceName: '书房 Mac' });
+  await call(env, 'POST', `/v1/pool/${uuid}/join`, { deviceId: 'dev-c', deviceName: '办公室 PC' });
+  await call(env, 'POST', `/v1/pool/${uuid}/devices/dev-b/approve`, {}, master);
+
+  const newItem = { ...renewedSocial('AT-9'), key: 'new@example.com' };
+  // 待审批设备 → 401 pending_approval
+  const pending = await call(env, 'POST', `/v1/pool/${uuid}/items`, { items: [newItem] }, devC);
+  assert.equal(pending.status, 401);
+  assert.equal(pending.body.error, 'pending_approval');
+  // 已批准设备新增 → 200，主设备 ping 能看到
+  const added = await call(env, 'POST', `/v1/pool/${uuid}/items`, { items: [newItem] }, devB);
+  assert.equal(added.status, 200);
+  const masterPing = await call(env, 'POST', `/v1/pool/${uuid}/ping`, {}, master);
+  assert.deepEqual(masterPing.body.items.map((i) => i.key), ['alice@example.com', 'new@example.com']);
+  // 覆盖主设备手上的有效条目 → 409，池内容不变
+  const conflict = await call(env, 'POST', `/v1/pool/${uuid}/items`, { items: [renewedSocial('AT-X')] }, devB);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error, 'item_conflict');
+  assert.deepEqual(conflict.body.keys, ['alice@example.com']);
+  assert.equal(
+    fetchPool(env.DB, uuid, 't', T0).items.find((i) => i.key === 'alice@example.com').access_token,
+    'AT-1'
+  );
+  // 已移除设备 → 401 device_removed
+  await call(env, 'POST', `/v1/pool/${uuid}/devices/dev-b/remove`, {}, master);
+  const removed = await call(env, 'POST', `/v1/pool/${uuid}/items`, { items: [newItem] }, devB);
+  assert.equal(removed.status, 401);
+  assert.equal(removed.body.error, 'device_removed');
 });
 
 test('HTTP: 任一设备上报 401 标不可用，从设备可用不同令牌覆盖；pending / removed 不可上报', async () => {
@@ -884,11 +942,11 @@ test('HTTP: 任一设备上报 401 标不可用，从设备可用不同令牌覆
   const got = await call(env, 'GET', `/v1/pool/${uuid}`, undefined, master);
   assert.equal(got.body.items[0].invalid, true);
 
-  // 从设备重传同一条坏令牌 → 401 master_required，标记还在
+  // 从设备重传同一条坏令牌 → 409 item_conflict，标记还在
   const same = await call(env, 'POST', `/v1/pool/${uuid}/items`, { items: [socialItem()] }, devB);
-  assert.equal(same.status, 401);
-  assert.equal(same.body.error, 'master_required');
-  // 从设备新增账号 → 401 master_required
+  assert.equal(same.status, 409);
+  assert.equal(same.body.error, 'item_conflict');
+  // 从设备新增账号 → 200，主从 ping 都能看到
   const addNew = await call(
     env,
     'POST',
@@ -896,7 +954,12 @@ test('HTTP: 任一设备上报 401 标不可用，从设备可用不同令牌覆
     { items: [{ ...renewedSocial('AT-9'), key: 'new@example.com' }] },
     devB
   );
-  assert.equal(addNew.status, 401);
+  assert.equal(addNew.status, 200);
+  const afterAdd = await call(env, 'POST', `/v1/pool/${uuid}/ping`, {}, devB);
+  assert.deepEqual(
+    afterAdd.body.items.map((i) => i.key),
+    ['alice@example.com', 'new@example.com']
+  );
 
   // 从设备用不同令牌覆盖 → 200，标记被清掉
   const overwrite = await call(

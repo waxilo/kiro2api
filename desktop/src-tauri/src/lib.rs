@@ -142,6 +142,7 @@ pub fn run() {
             pool::k2a_pool_remove_device,
             pool::k2a_pool_set_remark,
             pool::k2a_pool_add_items,
+            pool::k2a_pool_contribute_items,
             kiro::k2a_models,
             kiro::k2a_access,
             kiro::k2a_start,
