@@ -20,6 +20,7 @@ import {
   dispatch,
   navigate,
   refresh,
+  reorderAccounts,
   savePort,
   setCloudRemarkInput,
   setCodexFilter,
@@ -332,6 +333,74 @@ function bindEvents(container: HTMLElement): void {
       setCodexFilter('');
     }
   });
+
+  // 账号行拖拽排序（只有顺序轮询模式会渲染 `draggable="true"` 的账号行）。
+  // 落点按目标行的垂直中线判定插到前面还是后面；松手时把完整 id 顺序交给动作层落盘。
+  let dragAccountId: string | null = null;
+  let dropTarget: { id: string; after: boolean } | null = null;
+  const clearDropMark = (): void => {
+    container
+      .querySelectorAll('.account-row.is-drop-before, .account-row.is-drop-after')
+      .forEach((row) => row.classList.remove('is-drop-before', 'is-drop-after'));
+  };
+  const resetDragState = (): void => {
+    dragAccountId = null;
+    dropTarget = null;
+    clearDropMark();
+    container
+      .querySelectorAll('.account-row.is-dragging')
+      .forEach((row) => row.classList.remove('is-dragging'));
+  };
+  const dragRowFrom = (target: EventTarget | null): HTMLElement | null =>
+    (target as HTMLElement | null)?.closest<HTMLElement>('.account-row[draggable="true"]') ?? null;
+
+  container.addEventListener('dragstart', (event) => {
+    const row = dragRowFrom(event.target);
+    if (!row?.dataset.accountId) return;
+    dragAccountId = row.dataset.accountId;
+    dropTarget = null;
+    row.classList.add('is-dragging');
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', dragAccountId);
+    }
+  });
+
+  container.addEventListener('dragover', (event) => {
+    if (!dragAccountId) return;
+    const row = dragRowFrom(event.target);
+    if (!row?.dataset.accountId || row.dataset.accountId === dragAccountId) {
+      clearDropMark();
+      dropTarget = null;
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    const rect = row.getBoundingClientRect();
+    const after = event.clientY > rect.top + rect.height / 2;
+    clearDropMark();
+    row.classList.add(after ? 'is-drop-after' : 'is-drop-before');
+    dropTarget = { id: row.dataset.accountId, after };
+  });
+
+  container.addEventListener('drop', (event) => {
+    if (!dragAccountId) return;
+    event.preventDefault();
+    const moving = dragAccountId;
+    const target = dropTarget;
+    resetDragState();
+    if (!target || target.id === moving) return;
+    const ids = (store.get().accounts?.accounts ?? []).map((account) => account.id);
+    const from = ids.indexOf(moving);
+    if (from < 0) return;
+    ids.splice(from, 1);
+    const targetIndex = ids.indexOf(target.id);
+    if (targetIndex < 0) return;
+    ids.splice(target.after ? targetIndex + 1 : targetIndex, 0, moving);
+    void reorderAccounts(ids);
+  });
+
+  container.addEventListener('dragend', () => resetDragState());
 
   // 窗口重新可见 / 重新获得焦点时补一次状态同步。
   //

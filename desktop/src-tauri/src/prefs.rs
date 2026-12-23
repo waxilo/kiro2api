@@ -84,6 +84,14 @@ pub(crate) struct AppConfig {
     /// 这里只存 id，不存路径 —— 路径是账号扫描的产物，换个位置（CLI 副本重建、
     /// 旧版凭据目录）时 id 仍然指得回同一个人。
     pub(crate) active_account: Option<String>,
+    /// 账号使用模式：`single`（默认）/ `sequential` / `credit`。
+    ///
+    /// 缺省（`None` 或认不出的值）按 `single`：只用优先账号，耗尽即停。
+    pub(crate) usage_mode: Option<String>,
+    /// 账号列表的手动顺序（账号 id 列表）。
+    ///
+    /// 顺序轮询按它选号、账号页按它展示；未列出的新账号追加在末尾。
+    pub(crate) account_order: Vec<String>,
     /// 账号身份缓存：账号 id → 邮箱 / 套餐。
     ///
     /// 用户真正能用来区分多账号的是邮箱，而邮箱只能联网问上游（getUsageLimits）。
@@ -165,6 +173,8 @@ impl Default for AppConfig {
             default_effort: None,
             context_window: None,
             active_account: None,
+            usage_mode: None,
+            account_order: Vec::new(),
             account_identities: HashMap::new(),
             login_sites: Vec::new(),
         }
@@ -427,6 +437,66 @@ pub(crate) fn active_account_pref() -> Option<String> {
 pub(crate) fn store_active_account(id: Option<&str>) -> Result<(), String> {
     update_config(|config| {
         config.active_account = id.map(str::to_string);
+        Ok(())
+    })
+}
+
+/// 账号使用模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageMode {
+    /// 只用优先账号；积分用尽即停止，不切换其它账号。
+    Single,
+    /// 按账号列表顺序使用：第一个用完或不可用才切到下一个。
+    Sequential,
+    /// 按剩余积分从高到低选账号。
+    Credit,
+}
+
+impl UsageMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Sequential => "sequential",
+            Self::Credit => "credit",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "single" => Some(Self::Single),
+            "sequential" => Some(Self::Sequential),
+            "credit" => Some(Self::Credit),
+            _ => None,
+        }
+    }
+}
+
+/// 当前使用模式；缺省或认不出的值按单账号。
+pub(crate) fn usage_mode_pref() -> UsageMode {
+    load_config()
+        .usage_mode
+        .as_deref()
+        .and_then(UsageMode::parse)
+        .unwrap_or(UsageMode::Single)
+}
+
+/// 写入使用模式。
+pub(crate) fn store_usage_mode(mode: UsageMode) -> Result<(), String> {
+    update_config(|config| {
+        config.usage_mode = Some(mode.as_str().to_string());
+        Ok(())
+    })
+}
+
+/// 账号列表手动顺序（空 = 按扫描顺序）。
+pub(crate) fn account_order() -> Vec<String> {
+    load_config().account_order
+}
+
+/// 写入账号列表手动顺序。
+pub(crate) fn store_account_order(ids: &[String]) -> Result<(), String> {
+    update_config(|config| {
+        config.account_order = ids.to_vec();
         Ok(())
     })
 }
@@ -829,5 +899,34 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!auto_update_enabled(back.auto_update));
+    }
+
+    #[test]
+    fn usage_mode_defaults_to_single_and_roundtrips() {
+        // 旧配置没有这两个字段 → 单账号模式、空顺序
+        let old: AppConfig = serde_json::from_str(r#"{"port":6000}"#).unwrap();
+        assert_eq!(old.usage_mode, None);
+        assert!(old.account_order.is_empty());
+        assert_eq!(
+            old.usage_mode
+                .as_deref()
+                .and_then(UsageMode::parse)
+                .unwrap_or(UsageMode::Single),
+            UsageMode::Single
+        );
+        assert_eq!(UsageMode::parse("bogus"), None);
+
+        let mut cfg = AppConfig::default();
+        cfg.usage_mode = Some(UsageMode::Sequential.as_str().to_string());
+        cfg.account_order = vec!["login:a".into(), "cli:b".into()];
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"usageMode\":\"sequential\""));
+        assert!(json.contains("\"accountOrder\":[\"login:a\",\"cli:b\"]"));
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.usage_mode.as_deref().and_then(UsageMode::parse),
+            Some(UsageMode::Sequential)
+        );
+        assert_eq!(back.account_order, vec!["login:a".to_string(), "cli:b".to_string()]);
     }
 }

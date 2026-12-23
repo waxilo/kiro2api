@@ -1,4 +1,4 @@
-// 账号：全账号按剩余积分自动调度；手动选择只作为同分时的优先项。
+// 账号：按使用模式调度全部账号（单账号 / 顺序轮询 / 积分轮询）。
 //
 // 所有来源的账号放在一张大列表里，靠名字旁的来源标签区分「归谁管」：
 //   * 登录 —— 本应用发起的设备码登录，凭据存在自己的数据目录，由本应用续期；
@@ -8,12 +8,34 @@
 //
 // 来源标签与状态胶囊同处 `.account-name` 的 22px 固定行高内，不撑高行。
 import { esc, localTime, remainingUntil } from '../../core/format';
-import type { AccountInfo, AccountSource } from '../../core/types';
-import { ACTION } from '../../state/actions';
+import type { AccountInfo, AccountSource, UsageMode } from '../../core/types';
+import { ACTION, USAGE_MODE_LABEL } from '../../state/actions';
 import type { AppState } from '../../state/app-state';
 import { ICON } from '../shared/icons';
 import { actionAttrs, emptyState, note } from '../shared/render';
 import type { ViewSpec } from './types';
+
+const MODE_ORDER: UsageMode[] = ['single', 'sequential', 'credit'];
+
+/** 每种模式的一句话说明（显示在分段控件下方）。 */
+const MODE_DESC: Record<UsageMode, string> = {
+  single: '只使用「设为优先」的账号；积分用尽后直接停止，不切换到其它账号。',
+  sequential: '按下方账号顺序使用：第一个用完或不可用才切到下一个；拖拽账号行可调整顺序。',
+  credit: '按剩余积分从高到低选账号；同分时「设为优先」的账号在前。',
+};
+
+function modeSwitch(state: AppState, mode: UsageMode): string {
+  const tabs = MODE_ORDER.map(
+    (item) => `<button class="tab${item === mode ? ' is-active' : ''}" data-action="usage-mode"
+        data-mode="${item}" aria-pressed="${item === mode}"
+        ${actionAttrs(state, ACTION.setUsageMode)}>${USAGE_MODE_LABEL[item]}</button>`,
+  ).join('');
+  return `
+    <div class="account-mode">
+      <div class="tabs" role="group" aria-label="使用模式">${tabs}</div>
+      <p class="account-mode-desc">${MODE_DESC[mode]}</p>
+    </div>`;
+}
 
 const SOURCE_TAG: Record<AccountSource, string> = {
   login: '登录',
@@ -37,7 +59,8 @@ function formatCredits(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
 }
 
-function accountRow(account: AccountInfo, state: AppState): string {
+function accountRow(account: AccountInfo, state: AppState, mode: UsageMode): string {
+  const sequential = mode === 'sequential';
   const credits =
     account.remainingCredits === null
       ? ''
@@ -58,8 +81,11 @@ function accountRow(account: AccountInfo, state: AppState): string {
 
   // 选中标记只有一种写法（与导航、模型卡同一个「选中」语义）；
   // 不可用则单独一颗警示胶囊 —— 它解释的是「为什么这颗按钮点了可能失败」。
+  // 顺序轮询按列表顺序选号，选中与「设为优先」都不参与，所以一并隐藏。
   const badges = [
-    account.selected ? '<span class="pill ok"><span class="pill-dot"></span>默认优先</span>' : '',
+    account.selected && !sequential
+      ? '<span class="pill ok"><span class="pill-dot"></span>默认优先</span>'
+      : '',
     !account.usable ? '<span class="pill warn"><span class="pill-dot"></span>不可用</span>' : '',
     account.creditsExhausted
       ? '<span class="pill err"><span class="pill-dot"></span>积分已用尽</span>'
@@ -74,13 +100,23 @@ function accountRow(account: AccountInfo, state: AppState): string {
       ? `<button class="small ghost" data-action="account-remove" data-id="${esc(account.id)}"
                ${actionAttrs(state, ACTION.removeAccount)}>退出登录</button>`
       : '';
-  const select = account.selected
-    ? ''
-    : `<button class="small" data-action="account-select" data-id="${esc(account.id)}"
+  const select =
+    sequential || account.selected
+      ? ''
+      : `<button class="small" data-action="account-select" data-id="${esc(account.id)}"
                ${actionAttrs(state, ACTION.selectAccount)}>设为优先</button>`;
+  // 顺序轮询模式：行首显示拖拽手柄，整行可拖拽重排（事件见 shell.ts）。
+  const grip = sequential
+    ? `<span class="account-grip" title="拖拽调整顺序" aria-hidden="true">${ICON.grip}</span>`
+    : '';
+  const selected = account.selected && !sequential;
+  const dragAttrs = sequential
+    ? ` draggable="true" data-account-id="${esc(account.id)}"`
+    : '';
 
   return `
-    <div class="account-row${account.selected ? ' is-selected' : ''}${account.usable ? '' : ' is-stale'}">
+    <div class="account-row${selected ? ' is-selected' : ''}${account.usable ? '' : ' is-stale'}"${dragAttrs}>
+      ${grip}
       <span class="account-mark">${ICON.account}</span>
       <div class="account-text">
         <div class="account-name">
@@ -102,7 +138,7 @@ export const accountsView: ViewSpec = {
   id: 'accounts',
   label: '账号',
   title: '账号',
-  desc: '全账号按剩余积分自动调度：新会话选积分最多的，会话内保持粘性，积分用尽时同会话强制切换',
+  desc: '按使用模式调度全部账号：单账号、顺序轮询或积分轮询',
 
   // 刷新放在这里而不是自动轮询：用户在 IDE / 终端里登录完，回来点一下就能看到。
   // 首屏那次扫描由分区导航触发（见 `state/actions` 的 `navigate`）。
@@ -115,8 +151,11 @@ export const accountsView: ViewSpec = {
       return note('正在扫描本机的账号…');
     }
     const accounts = state.accounts.accounts;
+    const mode = state.accounts.usageMode;
     const body = accounts.length
-      ? `<div class="account-list">${accounts.map((account) => accountRow(account, state)).join('')}</div>`
+      ? `<div class="account-list">${accounts
+          .map((account) => accountRow(account, state, mode))
+          .join('')}</div>`
       : emptyState(
           '还没有任何账号',
           '点右上角「登录账号」，或先在终端执行 kiro-cli login / 打开 Kiro IDE 登录一次后点「重新扫描」',
@@ -129,6 +168,7 @@ export const accountsView: ViewSpec = {
         <span class="card-head-spacer"></span>
         <span class="card-sub">${accounts.length} 个</span>
       </div>
+      ${modeSwitch(state, mode)}
       ${body}
       <p class="account-foot">登录账号由本应用续期；kiro-cli 续期写回原库、两边共用一份；桌面端就地使用 IDE 缓存、不代续；云池账号由所属池主设备续期，从设备只拉取。桌面端与 kiro-cli 账号不能在这里删除；云池账号在「云端管理」页管理。</p>
     </div>`;

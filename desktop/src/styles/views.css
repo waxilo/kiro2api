@@ -896,13 +896,70 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
   gap: var(--s-xs);
 }
 
+/* 使用模式：复用三方接入的分段控件（`.tabs` / `.tab`），下方一句当前模式说明。
+   放在账号列表上方，切换模式不改变卡片高度（说明文案固定一行高度）。 */
+.account-mode {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.account-mode-desc {
+  margin: 0;
+  min-height: 20px;
+  font-size: var(--t-caption);
+  line-height: 1.6;
+  color: var(--ink-subtle);
+}
+
 .account-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--s-sm);
   padding: 11px 13px;
   border-radius: var(--r-lg);
   background: var(--surface-2);
+}
+
+/* 拖拽手柄（仅顺序轮询模式渲染）：行首 18px 宽，握感区域够大但不挤账号名 */
+.account-grip {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 28px;
+  color: var(--ink-tertiary);
+  cursor: grab;
+}
+
+.account-row.is-dragging {
+  opacity: 0.45;
+}
+
+.account-row.is-dragging .account-grip {
+  cursor: grabbing;
+}
+
+/* 落点指示线：用伪元素画在行外 1px 处，不占布局、不改变行高 */
+.account-row.is-drop-before::before,
+.account-row.is-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--primary);
+  pointer-events: none;
+}
+
+.account-row.is-drop-before::before {
+  top: -1px;
+}
+
+.account-row.is-drop-after::after {
+  bottom: -1px;
 }
 
 .account-row.is-selected {

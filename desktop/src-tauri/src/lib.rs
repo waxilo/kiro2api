@@ -130,6 +130,8 @@ pub fn run() {
             kiro::k2a_status,
             accounts::k2a_accounts_list,
             accounts::k2a_account_select,
+            accounts::k2a_usage_mode_set,
+            accounts::k2a_accounts_reorder,
             accounts::k2a_account_identify,
             accounts::k2a_account_remove,
             pool::k2a_pool_status,

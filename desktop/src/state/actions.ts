@@ -21,6 +21,7 @@ import type {
   SidecarProgress,
   SidecarStatus,
   UsageInfo,
+  UsageMode,
 } from '../core/types';
 import { updater } from '../services/updater';
 import {
@@ -66,6 +67,8 @@ export const ACTION = {
   setDefaults: '更新默认值',
   login: '发起登录',
   selectAccount: '切换账号',
+  setUsageMode: '切换使用模式',
+  reorderAccounts: '调整账号顺序',
   removeAccount: '移除账号',
   identifyAccount: '识别账号',
   poolUpload: '上传到云池',
@@ -110,6 +113,9 @@ const ACTION_SCOPE: Record<string, Scope> = {
   [ACTION.login]: 'scoped',
   // 切换 / 移除账号会改「代理用谁」并按原端口重启代理，属于改配置
   [ACTION.selectAccount]: 'global',
+  // 使用模式同样会改调度配置并重启代理；拖拽排序只改顺序，同属写配置
+  [ACTION.setUsageMode]: 'global',
+  [ACTION.reorderAccounts]: 'global',
   [ACTION.removeAccount]: 'global',
   // 识别只读上游一次（不落配置，除身份缓存），与查询额度同类
   [ACTION.identifyAccount]: 'scoped',
@@ -673,6 +679,28 @@ export async function selectAccount(id: string): Promise<void> {
     const label =
       store.get().accounts?.accounts.find((account) => account.id === id)?.label ?? '新账号';
     feedback.toast(`已切换到 ${label}`);
+  });
+}
+
+/** 使用模式的中文名（切换提示与账号页分段控件共用）。 */
+export const USAGE_MODE_LABEL: Record<UsageMode, string> = {
+  single: '单账号',
+  sequential: '顺序轮询',
+  credit: '积分轮询',
+};
+
+/** 切换账号使用模式。后端会落盘并按原端口重启代理，清掉旧模式的会话绑定。 */
+export async function setUsageMode(mode: UsageMode): Promise<void> {
+  await run(ACTION.setUsageMode, async () => {
+    store.set({ accounts: await backend.setUsageMode(mode) });
+    feedback.toast(`已切换为${USAGE_MODE_LABEL[mode]}模式`);
+  });
+}
+
+/** 保存账号列表顺序（顺序轮询模式拖拽重排）。成功不提示，避免拖一下就弹一次。 */
+export async function reorderAccounts(ids: string[]): Promise<void> {
+  await run(ACTION.reorderAccounts, async () => {
+    store.set({ accounts: await backend.reorderAccounts(ids) });
   });
 }
 
@@ -1421,6 +1449,14 @@ export async function dispatch(action: string, dataset: DOMStringMap): Promise<v
     case 'account-remove': {
       const id = dataset.id;
       if (id) await removeAccount(id);
+      return;
+    }
+
+    case 'usage-mode': {
+      const mode = dataset.mode;
+      if (mode === 'single' || mode === 'sequential' || mode === 'credit') {
+        await setUsageMode(mode);
+      }
       return;
     }
 

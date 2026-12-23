@@ -101,4 +101,13 @@ export const ICON = {
     '<path d="M8 1.9l5.3 3v6.2l-5.3 3-5.3-3V4.9z"/>' +
       '<circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/>',
   ),
+
+  /** 拖拽手柄：两列三点。 */
+  grip: svg(`
+    <circle cx="5.6" cy="4" r="1" fill="currentColor" stroke="none"/>
+    <circle cx="10.4" cy="4" r="1" fill="currentColor" stroke="none"/>
+    <circle cx="5.6" cy="8" r="1" fill="currentColor" stroke="none"/>
+    <circle cx="10.4" cy="8" r="1" fill="currentColor" stroke="none"/>
+    <circle cx="5.6" cy="12" r="1" fill="currentColor" stroke="none"/>
+    <circle cx="10.4" cy="12" r="1" fill="currentColor" stroke="none"/>`),
 };

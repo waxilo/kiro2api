@@ -127,6 +127,8 @@ pub struct AccountsView {
     pub accounts: Vec<AccountInfo>,
     /// 实际生效的账号 id（配置里选中的那个；没选过就是自动挑出来的那个）。
     pub active_id: Option<String>,
+    /// 账号使用模式（`single` / `sequential` / `credit`）。
+    pub usage_mode: String,
 }
 
 /// 账号目录里的自述文件。
@@ -260,6 +262,7 @@ pub(crate) fn list() -> AccountsView {
             })
             .collect(),
         active_id: active,
+        usage_mode: prefs::usage_mode_pref().as_str().to_string(),
     }
 }
 
@@ -679,6 +682,20 @@ pub(crate) fn select(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 保存账号列表的新顺序（拖拽重排）。未列出的账号按扫描顺序接在末尾。
+pub(crate) fn reorder(ids: &[String]) -> Result<(), String> {
+    let current = candidates(
+        &paths::accounts_root(),
+        &paths::own_credential_dir(),
+        &paths::kiro_sso_cache_dir(),
+        &cli_bridge::scan(),
+    );
+    let current_ids: Vec<String> = current.into_iter().map(|candidate| candidate.id).collect();
+    let ordered = merge_account_order(&current_ids, ids)
+        .ok_or_else(|| "账号顺序无效，请刷新后重试".to_string())?;
+    prefs::store_account_order(&ordered)
+}
+
 /// 移除一个账号。
 ///
 /// - **登录账号**：本机目录直删；
@@ -811,12 +828,49 @@ pub(crate) fn login_dir(hash: &str) -> PathBuf {
 // ── 扫描 ────────────────────────────────────────────────────────────────
 
 fn discover() -> Vec<Candidate> {
-    candidates(
+    let list = candidates(
         &paths::accounts_root(),
         &paths::own_credential_dir(),
         &paths::kiro_sso_cache_dir(),
         &cli_bridge::scan(),
-    )
+    );
+    apply_account_order(list, &prefs::account_order())
+}
+
+/// 按保存的手动顺序重排账号；未列出的账号（新登录的）保持扫描顺序追加在末尾。
+fn apply_account_order(list: Vec<Candidate>, order: &[String]) -> Vec<Candidate> {
+    if order.is_empty() {
+        return list;
+    }
+    let mut remaining = list;
+    let mut ordered: Vec<Candidate> = Vec::with_capacity(remaining.len());
+    for id in order {
+        if let Some(index) = remaining.iter().position(|candidate| candidate.id == *id) {
+            ordered.push(remaining.remove(index));
+        }
+    }
+    ordered.extend(remaining);
+    ordered
+}
+
+/// 把「请求的新顺序」合并成完整顺序：只认当前存在的 id（去重），未列出的追加在末尾。
+/// 没有任何有效 id 时返回 `None`（调用方据此报错，避免把顺序清空）。
+fn merge_account_order(current: &[String], requested: &[String]) -> Option<Vec<String>> {
+    let mut ordered: Vec<String> = Vec::new();
+    for id in requested {
+        if current.contains(id) && !ordered.contains(id) {
+            ordered.push(id.clone());
+        }
+    }
+    if ordered.is_empty() && !current.is_empty() {
+        return None;
+    }
+    for id in current {
+        if !ordered.contains(id) {
+            ordered.push(id.clone());
+        }
+    }
+    Some(ordered)
 }
 
 /// 扫描四类位置，产出候选账号（顺序 = 自动选择的优先级：登录 > 桌面端 > CLI）。
@@ -1295,6 +1349,27 @@ fn install_login_files(
 #[tauri::command]
 pub fn k2a_accounts_list() -> AccountsView {
     list()
+}
+
+/// 切换账号使用模式：落盘后按原端口重启代理（清空会话绑定，下一次请求即按新模式选号）。
+#[tauri::command]
+pub async fn k2a_usage_mode_set(app: AppHandle, mode: String) -> Result<AccountsView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = prefs::UsageMode::parse(&mode)
+            .ok_or_else(|| format!("未知的账号使用模式：{mode}"))?;
+        prefs::store_usage_mode(parsed)?;
+        service::restart_proxy_if_running(&app);
+        Ok(list())
+    })
+    .await
+    .map_err(|e| format!("切换使用模式任务失败：{e}"))?
+}
+
+/// 保存账号列表顺序（拖拽重排，顺序轮询模式按它选号）。
+#[tauri::command]
+pub fn k2a_accounts_reorder(ids: Vec<String>) -> Result<AccountsView, String> {
+    reorder(&ids)?;
+    Ok(list())
 }
 
 /// 切换账号：落盘 → 清掉旧账号的模型/额度缓存 → 按原端口重启代理 → 后台刷新。
@@ -2069,6 +2144,58 @@ mod tests {
         let cloud = root.path().join("cloud/p1/keyd");
         fs::create_dir_all(&cloud).unwrap();
         assert!(restore_login_from_cloud_dir_in(&root.path().join("login"), &cloud).is_none());
+    }
+
+    #[test]
+    fn apply_account_order_follows_saved_order_and_appends_new_accounts() {
+        let make = |id: &str, source: AccountSource, usable: bool| Candidate {
+            id: id.to_string(),
+            source,
+            dir: PathBuf::from("."),
+            facts: TokenFacts {
+                access_fresh: usable,
+                ..Default::default()
+            },
+            cli: None,
+            note: None,
+        };
+        let list = vec![
+            make("login:a", AccountSource::Login, true),
+            make("cli:b", AccountSource::Cli, true),
+            make("cloud:p:c", AccountSource::Cloud, true),
+        ];
+        // 保存顺序：cloud 在前、cli 在后；login:a 未列出 → 追加末尾
+        let order = vec!["cloud:p:c".to_string(), "cli:b".to_string()];
+        let ids: Vec<String> = apply_account_order(list.clone(), &order)
+            .into_iter()
+            .map(|candidate| candidate.id)
+            .collect();
+        assert_eq!(ids, vec!["cloud:p:c", "cli:b", "login:a"]);
+
+        // 空顺序 = 保持扫描顺序
+        let ids: Vec<String> = apply_account_order(list, &[])
+            .into_iter()
+            .map(|candidate| candidate.id)
+            .collect();
+        assert_eq!(ids, vec!["login:a", "cli:b", "cloud:p:c"]);
+    }
+
+    #[test]
+    fn merge_account_order_filters_unknown_and_keeps_missing_at_end() {
+        let current = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        // 未知 id 过滤、重复 id 去重、未列出的 c 追加末尾
+        let merged = merge_account_order(
+            &current,
+            &["c".to_string(), "ghost".to_string(), "a".to_string(), "c".to_string()],
+        );
+        assert_eq!(
+            merged,
+            Some(vec!["c".to_string(), "a".to_string(), "b".to_string()])
+        );
+        // 一个有效 id 都没有：拒绝，避免把顺序清空
+        assert_eq!(merge_account_order(&current, &["ghost".to_string()]), None);
+        // 空账号列表：空顺序也算有效
+        assert_eq!(merge_account_order(&[], &[]), Some(Vec::new()));
     }
 
     /// 用 CLI 库造一个候选账号（副本目录可以还不存在）。

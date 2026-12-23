@@ -28,6 +28,7 @@ import type {
   SidecarStatus,
   UpdateSourceState,
   UsageInfo,
+  UsageMode,
   WorkbuddyImportSummary,
   WorkbuddyScan,
 } from './types';
@@ -68,6 +69,10 @@ export const backend = {
   removeAccount: (id: string) => invoke<ProxyStatus>('k2a_account_remove', { id }),
   /** 联网识别一个账号的邮箱与套餐（getUsageLimits），结果写进后端身份缓存。 */
   identifyAccount: (id: string) => invoke<AccountInfo>('k2a_account_identify', { id }),
+  /** 切换账号使用模式（落盘并按原端口重启代理，清掉会话绑定）。 */
+  setUsageMode: (mode: UsageMode) => invoke<AccountsView>('k2a_usage_mode_set', { mode }),
+  /** 保存账号列表顺序（拖拽重排；顺序轮询模式按它选号）。 */
+  reorderAccounts: (ids: string[]) => invoke<AccountsView>('k2a_accounts_reorder', { ids }),
 
   // ── 云池（多池：可同时是主设备 / 从设备） ─────────────────────────────
   /** 读云池状态（全部绑定池，本地读取，不发网络请求）。 */

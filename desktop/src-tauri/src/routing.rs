@@ -1,10 +1,13 @@
-//! 多账号调度：按积分排序 + 会话粘性 + 额度耗尽强制切换。
+//! 多账号调度：按使用模式选号 + 会话粘性 + 额度耗尽强制切换。
 //!
-//! 规则只有两条：
-//! 1. **新会话**（第一次出现的会话标识）从全部可用账号里挑剩余积分最多的；
-//! 2. **同一会话** 一旦绑定到某个账号，就保持粘性，不会因为别的账号积分更多而
-//!    优雅切走；只有该账号积分用尽（上游回配额错误）时，才在**该会话内强制切换**
-//!    到下一个剩余积分最多的账号，并更新会话绑定。
+//! 使用模式（`prefs::usage_mode_pref`，账号页切换）：
+//! - **单账号（默认）**：只用优先账号，积分用尽就停止，不切换其它账号；
+//! - **顺序轮询**：按账号列表顺序用，第一个用完或不可用才切到下一个；
+//! - **积分轮询**：新会话选剩余积分最多的，同一会话保持粘性。
+//!
+//! 除单账号模式外，同一会话一旦绑定到某个账号就保持粘性，不会因为别的账号
+//! 更「优先」而优雅切走；只有该账号积分用尽（上游回配额错误）时，才在**该会话内**
+//! 强制切换到下一个可用账号，并更新会话绑定。
 //!
 //! 账号范围覆盖全部来源（登录 / kiro-cli / 桌面端 / 云池），但不可用与
 //! 云池里已标记令牌失效（401）的账号不参与。积分快照来自 `getUsageLimits`，
@@ -26,7 +29,7 @@ use tiny_http::Request as HttpRequest;
 use crate::accounts::{self, RouteCandidate};
 use crate::kiro::auth::Auth;
 use crate::kiro::service::{KIRO_MANAGEMENT_URL, KIRO_RUNTIME_URL};
-use crate::prefs;
+use crate::prefs::{self, UsageMode};
 
 /// 会话粘性的过期时间：超过一天没再出现就当新会话。
 const SESSION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
@@ -109,6 +112,7 @@ impl AccountRouter {
             });
         }
         let now = now_ms();
+        let mode = prefs::usage_mode_pref();
         let candidates = accounts::route_candidates();
         let usages = prefs::account_usages();
         let mut state = self
@@ -117,7 +121,24 @@ impl AccountRouter {
             .map_err(|_| "账号调度锁已损坏，请重启应用".to_string())?;
         cleanup_sessions(&mut state.sessions, now);
 
-        // 会话粘性：绑定账号仍然可用且没被判定耗尽时，不因为别的账号积分更多就切走。
+        // 单账号模式：只认优先账号，不因会话粘性换号，也不看其它账号积分。
+        if mode == UsageMode::Single {
+            let Some(candidate) = candidates.iter().find(|candidate| candidate.preferred) else {
+                return Err(no_account_message(&candidates, &usages, now));
+            };
+            if !candidate.usable {
+                return Err("当前优先账号不可用，单账号模式不会切换到其它账号".to_string());
+            }
+            if !is_eligible(usages.get(&candidate.id), now) {
+                return Err("当前优先账号积分已用尽，单账号模式不会切换到其它账号".to_string());
+            }
+            let id = candidate.id.clone();
+            let auth = self.auth_for(&mut state, &id)?;
+            bind_session(&mut state.sessions, session_key, &id, now);
+            return Ok(RoutedAccount { id, auth });
+        }
+
+        // 会话粘性：绑定账号仍然可用且没被判定耗尽时，不因为别的账号更「优先」就切走。
         if let Some(binding) = state.sessions.get_mut(session_key) {
             if candidates.iter().any(|candidate| {
                 candidate.id == binding.account_id
@@ -131,8 +152,8 @@ impl AccountRouter {
             }
         }
 
-        // 新会话 / 强制重选：按剩余积分选。
-        let Some(chosen) = choose_best(&candidates, &usages, now, &HashSet::new()) else {
+        // 新会话 / 强制重选：按模式选号。
+        let Some(chosen) = pick_account(mode, &candidates, &usages, now, &HashSet::new()) else {
             return Err(no_account_message(&candidates, &usages, now));
         };
         let auth = self.auth_for(&mut state, &chosen)?;
@@ -157,6 +178,14 @@ impl AccountRouter {
         if let Err(error) = prefs::mark_account_exhausted(failed_id, true) {
             eprintln!("[routing] 写入账号耗尽标记失败（{failed_id}）：{error}");
         }
+        let mode = prefs::usage_mode_pref();
+        // 单账号模式：用完即停，不切其它账号。
+        if mode == UsageMode::Single {
+            crate::diag::log(&format!(
+                "[routing] 账号 {failed_id} 积分用尽，单账号模式停止（会话 {session_key}）"
+            ));
+            return Err("当前优先账号积分已用尽，单账号模式不会切换到其它账号".to_string());
+        }
         crate::diag::log(&format!(
             "[routing] 账号 {failed_id} 积分用尽，会话 {session_key} 尝试切换"
         ));
@@ -170,7 +199,7 @@ impl AccountRouter {
             .map_err(|_| "账号调度锁已损坏，请重启应用".to_string())?;
         cleanup_sessions(&mut state.sessions, now);
 
-        let Some(chosen) = choose_best(&candidates, &usages, now, &excluded) else {
+        let Some(chosen) = pick_account(mode, &candidates, &usages, now, &excluded) else {
             return Err("所有可用账号的积分都已用尽，请等待额度重置或添加账号".to_string());
         };
         let auth = self.auth_for(&mut state, &chosen)?;
@@ -330,6 +359,40 @@ pub(crate) fn choose_best(
     rank_candidates(candidates, usages, now, excluded)
         .into_iter()
         .next()
+}
+
+/// 按使用模式选号（纯函数，便于单测）。
+///
+/// - `Single`：只返回优先账号（须可用、未耗尽、未被排除），否则 `None`；
+/// - `Sequential`：按候选顺序（= 账号列表顺序）取第一个可用、未耗尽、未被排除的；
+/// - `Credit`：剩余积分从高到低（`rank_candidates` 的排序）。
+pub(crate) fn pick_account(
+    mode: UsageMode,
+    candidates: &[RouteCandidate],
+    usages: &HashMap<String, prefs::AccountUsage>,
+    now: i64,
+    excluded: &HashSet<String>,
+) -> Option<String> {
+    match mode {
+        UsageMode::Single => candidates
+            .iter()
+            .find(|candidate| {
+                candidate.preferred
+                    && candidate.usable
+                    && !excluded.contains(&candidate.id)
+                    && is_eligible(usages.get(&candidate.id), now)
+            })
+            .map(|candidate| candidate.id.clone()),
+        UsageMode::Sequential => candidates
+            .iter()
+            .find(|candidate| {
+                candidate.usable
+                    && !excluded.contains(&candidate.id)
+                    && is_eligible(usages.get(&candidate.id), now)
+            })
+            .map(|candidate| candidate.id.clone()),
+        UsageMode::Credit => choose_best(candidates, usages, now, excluded),
+    }
 }
 
 fn no_account_message(
@@ -739,6 +802,93 @@ mod tests {
         let after = crate::kiro::auth::parse_expiry_ms("2026-01-01T00:00:01Z").unwrap();
         let ranked = rank_candidates(&candidates, &usages, after, &HashSet::new());
         assert_eq!(ranked, vec!["b".to_string(), "a".to_string()]);
+    }
+
+    #[test]
+    fn single_mode_uses_only_preferred_account() {
+        let candidates = vec![
+            candidate("preferred", true, true),
+            candidate("rich", true, false),
+        ];
+        let usages = HashMap::from([
+            ("preferred".to_string(), usage(5.0, 100.0, false)),
+            ("rich".to_string(), usage(99.0, 100.0, false)),
+        ]);
+        // 哪怕 rich 积分更多，单账号模式也只用 preferred
+        assert_eq!(
+            pick_account(UsageMode::Single, &candidates, &usages, 1000, &HashSet::new()),
+            Some("preferred".to_string())
+        );
+
+        // preferred 耗尽：直接 None（不切到 rich）
+        let usages = HashMap::from([
+            ("preferred".to_string(), usage(0.0, 100.0, true)),
+            ("rich".to_string(), usage(99.0, 100.0, false)),
+        ]);
+        assert_eq!(
+            pick_account(UsageMode::Single, &candidates, &usages, 1000, &HashSet::new()),
+            None
+        );
+
+        // preferred 不可用：同样不切到 rich
+        let candidates = vec![
+            candidate("preferred", false, true),
+            candidate("rich", true, false),
+        ];
+        let usages = HashMap::from([("rich".to_string(), usage(99.0, 100.0, false))]);
+        assert_eq!(
+            pick_account(UsageMode::Single, &candidates, &usages, 1000, &HashSet::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn sequential_mode_follows_list_order_and_skips_unavailable() {
+        let candidates = vec![
+            candidate("first", true, false),
+            candidate("second", true, false),
+            candidate("third", true, false),
+        ];
+        let usages = HashMap::from([
+            ("first".to_string(), usage(1.0, 100.0, false)),
+            ("second".to_string(), usage(0.0, 100.0, false)),
+            ("third".to_string(), usage(99.0, 100.0, false)),
+        ]);
+        // 顺序模式不看积分：first 可用就用 first
+        assert_eq!(
+            pick_account(UsageMode::Sequential, &candidates, &usages, 1000, &HashSet::new()),
+            Some("first".to_string())
+        );
+
+        // first 刚耗尽被排除 → 跳过耗尽的 second → third
+        let excluded = HashSet::from(["first".to_string()]);
+        assert_eq!(
+            pick_account(UsageMode::Sequential, &candidates, &usages, 1000, &excluded),
+            Some("third".to_string())
+        );
+
+        // 全部耗尽 / 排除 → None
+        let excluded = HashSet::from(["first".to_string(), "third".to_string()]);
+        assert_eq!(
+            pick_account(UsageMode::Sequential, &candidates, &usages, 1000, &excluded),
+            None
+        );
+    }
+
+    #[test]
+    fn credit_mode_still_picks_highest_remaining() {
+        let candidates = vec![
+            candidate("first", true, false),
+            candidate("second", true, false),
+        ];
+        let usages = HashMap::from([
+            ("first".to_string(), usage(1.0, 100.0, false)),
+            ("second".to_string(), usage(99.0, 100.0, false)),
+        ]);
+        assert_eq!(
+            pick_account(UsageMode::Credit, &candidates, &usages, 1000, &HashSet::new()),
+            Some("second".to_string())
+        );
     }
 
     #[test]

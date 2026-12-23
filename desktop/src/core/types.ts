@@ -38,6 +38,14 @@ export interface RequestLogEntry {
 export type AccountSource = 'login' | 'cli' | 'desktop' | 'cloud';
 
 /**
+ * 账号使用模式：
+ * - `single`：只用「设为优先」的账号，积分用尽即停，不切换其它账号；
+ * - `sequential`：按账号列表顺序使用，第一个用完或不可用才切下一个；
+ * - `credit`：按剩余积分从高到低选账号。
+ */
+export type UsageMode = 'single' | 'sequential' | 'credit';
+
+/**
  * 一个 Kiro 账号。
  *
  * 三个来源的令牌格式完全一致，区别只在「归谁管」：登录与 CLI 是本应用的独立副本，
@@ -87,6 +95,8 @@ export interface AccountsView {
   accounts: AccountInfo[];
   /** 实际生效的账号 id（没手动选过就是自动挑出来的那个）。 */
   activeId: string | null;
+  /** 当前账号使用模式。 */
+  usageMode: UsageMode;
 }
 
 /**
