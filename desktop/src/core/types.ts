@@ -377,6 +377,8 @@ export interface UpdateState {
   total: number;
   /** 下载源：当前选择、可选项、本次实际走的源。读取失败时为 null。 */
   source: UpdateSourceState | null;
+  /** 定时更新开关：每天本地时间 05:00 自动检查并安装；默认开启。 */
+  autoUpdate: boolean;
 }
 
 /**

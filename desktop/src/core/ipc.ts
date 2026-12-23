@@ -180,6 +180,10 @@ export const backend = {
    * 所以调用方拿到返回值之后应当立刻重新检查一次更新，那时走的才是新线路。
    */
   setUpdateSource: (id: string) => invoke<UpdateSourceState>('k2a_update_source_set', { id }),
+  /** 读定时更新开关（纯本地读取，未配置时后端返回默认开启）。 */
+  autoUpdateGet: () => invoke<boolean>('k2a_auto_update_get'),
+  /** 切换定时更新开关并落盘；返回生效后的值。 */
+  autoUpdateSet: (enabled: boolean) => invoke<boolean>('k2a_auto_update_set', { enabled }),
 
   // ── 默认值（思考级别 / 上下文大小）────────────────────────────────────
   /**

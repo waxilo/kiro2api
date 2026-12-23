@@ -146,6 +146,7 @@ export const updater = {
     }
     // 先出「下载源」那一栏再检查：否则用户会先看到检查结果、后看到下拉框，闪一下。
     await this.loadSource();
+    await this.loadAutoUpdate();
     void this.check(false);
   },
 
@@ -179,6 +180,36 @@ export const updater = {
       // 实际没生效的值上 —— 界面在说谎。
       patch({ source: previous.source, error: `切换下载源失败：${errorText(error)}` });
     }
+  },
+
+  /** 读取定时更新开关（纯本地）。失败只记 console：不影响手动检查更新。 */
+  async loadAutoUpdate(): Promise<void> {
+    try {
+      patch({ autoUpdate: await backend.autoUpdateGet() });
+    } catch (error) {
+      console.warn('[updater] 读取定时更新开关失败:', error);
+    }
+  },
+
+  /** 切换定时更新开关；失败时回退到原值，界面不说谎。 */
+  async setAutoUpdate(enabled: boolean): Promise<void> {
+    const previous = current().autoUpdate;
+    try {
+      patch({ autoUpdate: await backend.autoUpdateSet(enabled) });
+    } catch (error) {
+      patch({ autoUpdate: previous, error: `切换定时更新失败：${errorText(error)}` });
+    }
+  },
+
+  /**
+   * 定时更新：静默检查一次，有更新就走完整的下载 → 安装 → 重启流程（不弹提示）。
+   * 失败只落在「应用更新」分区的状态里，不打断用户。
+   */
+  async installScheduled(): Promise<void> {
+    if (this.busy) return;
+    await this.check(true);
+    if (!handle) return;
+    await this.install();
   },
 
   async check(force = false): Promise<void> {

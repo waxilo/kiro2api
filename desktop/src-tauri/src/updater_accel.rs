@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
-use crate::prefs::{store_update_source, update_source_pref};
+use crate::prefs::{auto_update_pref, store_auto_update, store_update_source, update_source_pref};
 
 /// 与 kiro2api 主代理（默认 5680）分开，且避开 ccm 的 47865，两应用可同时运行。
 pub(crate) const LISTEN_ADDR: &str = "127.0.0.1:47866";
@@ -633,6 +633,19 @@ fn current_source_state() -> UpdateSourceState {
 #[tauri::command]
 pub(crate) fn k2a_update_source_get() -> UpdateSourceState {
     current_source_state()
+}
+
+/// 读取定时更新开关（未配置时默认开启）。
+#[tauri::command]
+pub(crate) fn k2a_auto_update_get() -> bool {
+    auto_update_pref()
+}
+
+/// 切换定时更新开关并落盘；返回生效后的值。
+#[tauri::command]
+pub(crate) fn k2a_auto_update_set(enabled: bool) -> Result<bool, String> {
+    store_auto_update(enabled)?;
+    Ok(auto_update_pref())
 }
 
 /// 切换下载源并落盘；返回切换后的完整状态。

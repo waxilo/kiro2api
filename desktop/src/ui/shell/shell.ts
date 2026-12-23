@@ -292,6 +292,9 @@ function bindEvents(container: HTMLElement): void {
       case 'update-source-input':
         void updater.setSource((target as HTMLSelectElement).value);
         return;
+      case 'auto-update-input':
+        void updater.setAutoUpdate((target as HTMLInputElement).checked);
+        return;
       default:
         return;
     }

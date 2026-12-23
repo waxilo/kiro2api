@@ -173,6 +173,8 @@ pub fn run() {
             codex_restart::k2a_codex_restart,
             updater_accel::k2a_update_source_get,
             updater_accel::k2a_update_source_set,
+            updater_accel::k2a_auto_update_get,
+            updater_accel::k2a_auto_update_set,
             settings::k2a_preferences_get,
             settings::k2a_set_default_effort,
             settings::k2a_set_context_window,

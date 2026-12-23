@@ -259,6 +259,7 @@ const INITIAL_UPDATE: UpdateState = {
   downloaded: 0,
   total: 0,
   source: null,
+  autoUpdate: true,
 };
 
 export const store = createStore<AppState>({

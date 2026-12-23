@@ -94,6 +94,24 @@ function sourceCard(state: AppState, busy: boolean): string {
     </div>`;
 }
 
+/** 定时更新卡片：开关 + 一句行为说明（每天 05:00，应用运行期间生效）。 */
+function autoUpdateCard(state: AppState): string {
+  const on = state.update.autoUpdate;
+  return `
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">定时更新</span>
+        <span class="card-head-spacer"></span>
+        <span class="card-sub">每天 05:00 自动更新</span>
+      </div>
+      <label class="field is-row check-row">
+        <input id="auto-update-input" type="checkbox"${on ? ' checked' : ''} />
+        <span>每天 05:00 自动检查并安装更新</span>
+      </label>
+      ${note('到点自动下载、安装并重启，不弹提示；仅在应用运行期间生效，05:00 时应用未运行则当天不补跑。')}
+    </div>`;
+}
+
 export const updatesView: ViewSpec = {
   id: 'updates',
   label: '应用更新',
@@ -154,6 +172,7 @@ export const updatesView: ViewSpec = {
                   ${update.available && !downloading ? '' : ' disabled'}>下载并安装</button>
         </div>
       </div>
-      ${sourceCard(state, busy)}`;
+      ${sourceCard(state, busy)}
+      ${autoUpdateCard(state)}`;
   },
 };

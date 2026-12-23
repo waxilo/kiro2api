@@ -1299,3 +1299,19 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
   gap: var(--s-xs);
   margin-top: var(--s-md);
 }
+
+/* 定时更新开关行：复选框与文字同一行垂直居中 */
+.check-row {
+  align-items: center;
+  color: var(--ink);
+  font-size: var(--t-body);
+  cursor: pointer;
+}
+
+.check-row input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}

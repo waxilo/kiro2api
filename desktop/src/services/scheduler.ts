@@ -13,6 +13,9 @@ import { isPending, store } from '../state/app-state';
 import { ACTION } from '../state/actions';
 import { updater } from './updater';
 
+/** 定时更新的触发时刻（本地时间）：每天 05:00。 */
+const AUTO_UPDATE_HOUR = 5;
+
 /** 主循环心跳。三个任务各自按「上次执行时间」判断到没到期，tick 只负责挨个问一遍。 */
 const TICK_MS = 60_000;
 /** 额度刷新周期。上游按订阅周期计算用量，几分钟内的变化没有意义。 */
@@ -32,6 +35,14 @@ let inTick = false;
 let lastUsageAt = 0;
 let lastUpdateAt = 0;
 let lastCredentialAt = 0;
+/** 定时更新已执行（或跳过）的本地日期 `YYYY-MM-DD`；null = 今天还没轮到。 */
+let autoUpdateDay: string | null = null;
+
+function dayKey(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
 
 export const scheduler = {
   /** 外壳挂载后调用一次。启动刷新与 `updater.init()` 刚推过一轮，计时器从现在起算。 */
@@ -39,6 +50,10 @@ export const scheduler = {
     if (timer !== null) return;
     lastUsageAt = Date.now();
     lastUpdateAt = Date.now();
+    // 启动时若已过 05:00，今天的定时更新不补跑（应用当时没运行）；
+    // 若启动时还没到 05:00，留空，等今天 05:00 这一跳再触发。
+    const now = new Date();
+    if (now.getHours() >= AUTO_UPDATE_HOUR) autoUpdateDay = dayKey(now);
     timer = setInterval(() => void tick(), TICK_MS);
   },
 };
@@ -50,6 +65,7 @@ async function tick(): Promise<void> {
   try {
     await refreshUsageIfDue();
     await renewCredentialsIfDue();
+    await autoUpdateIfDue();
     await checkUpdateIfDue();
   } finally {
     inTick = false;
@@ -95,4 +111,20 @@ async function checkUpdateIfDue(): Promise<void> {
   lastUpdateAt = Date.now();
   // check(false) 是静默检查：结果与失败都只落在「应用更新」分区的状态里
   await updater.check(false);
+}
+
+/**
+ * 定时更新：开关开启、本地时间已过 05:00、当天还没执行过时触发一次。
+ * 正在下载/检查时跳过这一跳（不记日期，下一分钟再试）。
+ * 触发后无论有没有更新都记下当天日期，保证一天最多一次。
+ */
+async function autoUpdateIfDue(): Promise<void> {
+  if (!store.get().update.autoUpdate) return;
+  const now = new Date();
+  if (now.getHours() < AUTO_UPDATE_HOUR) return;
+  const today = dayKey(now);
+  if (autoUpdateDay === today) return;
+  if (updater.busy) return;
+  autoUpdateDay = today;
+  await updater.installScheduled();
 }

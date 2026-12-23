@@ -67,6 +67,10 @@ pub(crate) struct AppConfig {
     /// 其余取值是 `updater_accel` 里那份源清单的 id（`direct` 或某个镜像 id）——
     /// 认不出来的值一律按自动处理，这样将来下线某个镜像时，旧配置不会让更新彻底不可用。
     pub(crate) update_source: Option<String>,
+    /// 定时更新开关：每天本地时间 05:00 自动检查并安装更新。
+    ///
+    /// `None` 按**开启**处理（默认开启，且兼容旧配置）；只在应用运行期间生效。
+    pub(crate) auto_update: Option<bool>,
     /// 客户端没指定思考级别时由代理补上的那一档；`None` = 内置默认（`high`）。
     ///
     /// 这里只存用户选过的值，**不做校验** —— 合法档位属于 `settings` 的知识，
@@ -157,6 +161,7 @@ impl Default for AppConfig {
             usage_cache: None,
             account_usages: HashMap::new(),
             update_source: None,
+            auto_update: None,
             default_effort: None,
             context_window: None,
             active_account: None,
@@ -534,6 +539,26 @@ pub(crate) fn store_update_source(id: &str) -> Result<(), String> {
     })
 }
 
+// ── 定时更新开关 ────────────────────────────────────────────────────────
+
+/// 开关值 → 是否开启：没存过（`None`）时默认开启。
+fn auto_update_enabled(value: Option<bool>) -> bool {
+    value.unwrap_or(true)
+}
+
+/// 读取定时更新开关；未配置时默认开启。
+pub(crate) fn auto_update_pref() -> bool {
+    auto_update_enabled(load_config().auto_update)
+}
+
+/// 写入定时更新开关。
+pub(crate) fn store_auto_update(enabled: bool) -> Result<(), String> {
+    update_config(|config| {
+        config.auto_update = Some(enabled);
+        Ok(())
+    })
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -789,5 +814,20 @@ mod tests {
         let config: AppConfig = serde_json::from_str(r#"{"port":6000}"#).unwrap();
         assert_eq!(config.port, 6000);
         assert!(config.login_sites.is_empty());
+    }
+
+    #[test]
+    fn auto_update_defaults_to_enabled_and_roundtrips() {
+        // 旧配置没这个字段 → 默认开启
+        let old: AppConfig = serde_json::from_str(r#"{"port":6000}"#).unwrap();
+        assert_eq!(old.auto_update, None);
+        assert!(auto_update_enabled(old.auto_update));
+
+        // 显式关闭后序列化再读回来仍然是关闭
+        let mut cfg = AppConfig::default();
+        cfg.auto_update = Some(false);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!auto_update_enabled(back.auto_update));
     }
 }
