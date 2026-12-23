@@ -820,6 +820,38 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
   white-space: nowrap;
 }
 
+/* Trae 面板：两行可复制的接入参数（请求地址 / API 密钥），与模型网格同宽。 */
+.trae-fields {
+  display: grid;
+  gap: var(--s-xs);
+  margin-bottom: var(--s-sm);
+}
+
+.trae-field {
+  display: flex;
+  align-items: center;
+  gap: var(--s-sm);
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.trae-label {
+  flex: none;
+  width: 64px;
+  color: var(--ink-subtle);
+  font-size: var(--t-caption);
+}
+
+.trae-value {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--t-small);
+  word-break: break-all;
+}
+
 /* 卡片底部的一行说明：与弹窗时代的 modal-hint 同一句职责，只是改住卡片里。
    两个客户端各有一段说明（各自讲清勾选与「应用」的后果），字数不完全一样，
    但都占三行：给一个下限（14 内距 + 19×3 行），切换页签时这张卡不会因为说明少一行而矮 19px。 */

@@ -227,7 +227,7 @@ export interface AppState {
 }
 
 /** 「三方接入」分区的 tab 标识。接入新的第三方客户端时在这里扩。 */
-export type ThirdPartyTab = 'workbuddy' | 'codex';
+export type ThirdPartyTab = 'workbuddy' | 'codex' | 'trae';
 
 /** 一个正在执行的动作。 */
 export interface PendingAction {

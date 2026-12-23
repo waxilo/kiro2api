@@ -1202,6 +1202,19 @@ export async function dispatch(action: string, dataset: DOMStringMap): Promise<v
       await copyModel(dataset.model ?? '');
       return;
 
+    case 'copy-text': {
+      const text = dataset.text ?? '';
+      const label = dataset.label ?? '内容';
+      if (!text) return;
+      try {
+        const copied = await backend.copyText(text);
+        feedback.toast(copied ? `已复制${label}` : '没有可复制的内容', copied ? 'info' : 'error');
+      } catch (error) {
+        feedback.toast(errorText(error), 'error');
+      }
+      return;
+    }
+
     case 'clear-model-filter':
       setModelFilter('');
       return;

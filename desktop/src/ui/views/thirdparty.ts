@@ -26,6 +26,7 @@ interface TabSpec {
 const TABS: TabSpec[] = [
   { id: 'workbuddy', label: 'WorkBuddy' },
   { id: 'codex', label: 'Codex' },
+  { id: 'trae', label: 'Trae' },
 ];
 
 /**
@@ -46,7 +47,13 @@ export const thirdpartyView: ViewSpec = {
   head: () => '',
 
   body: (state) =>
-    `${tabBar(state)}${state.thirdPartyTab === 'workbuddy' ? workbuddyPanel(state) : codexPanel(state)}`,
+    `${tabBar(state)}${
+      state.thirdPartyTab === 'workbuddy'
+        ? workbuddyPanel(state)
+        : state.thirdPartyTab === 'codex'
+          ? codexPanel(state)
+          : traePanel(state)
+    }`,
 };
 
 function tabBar(state: AppState): string {
@@ -359,6 +366,71 @@ function countLabel(
   const base = query ? `${matched} / ${total}` : `共 ${total} 个`;
   const withImported = `${base} · 已接入 ${imported}`;
   return current ? `${withImported} · 当前 ${current}` : withImported;
+}
+
+/**
+ * Trae 面板：Trae 的自定义模型是账号级云端配置，本地 state.vscdb 只是缓存，
+ * 启动会被云端覆盖，因此无法像 WorkBuddy / Codex 那样写入本地文件 —— 这里给出
+ * 可复制的接入参数与操作步骤，由用户在 Trae 里添加自定义模型。
+ */
+function traePanel(state: AppState): string {
+  const access = state.access;
+  const base = (access?.openaiBaseUrl ?? '').replace(/\/+$/, '');
+  const endpoint = base ? `${base}/chat/completions` : '';
+  const hasKey = Boolean(access?.hasApiKey);
+  const running = Boolean(state.status?.running);
+  const models = (state.models?.models ?? []).filter(isSelectableModel);
+  const rates = state.models?.rates ?? {};
+
+  const warn = running
+    ? ''
+    : note('本应用代理未运行，Trae 添加模型时的连通性校验会失败；请先到概览页启动代理。', 'warn');
+
+  const endpointRow = `
+    <div class="trae-field">
+      <span class="trae-label">请求地址</span>
+      <code class="trae-value">${endpoint ? esc(endpoint) : '<span class="dim">地址读取中</span>'}</code>
+      <button class="small" type="button" data-action="copy-text" data-text="${esc(endpoint)}"
+              data-label="请求地址"${endpoint ? '' : ' disabled'}>复制地址</button>
+    </div>`;
+  const keyRow = `
+    <div class="trae-field">
+      <span class="trae-label">API 密钥</span>
+      <code class="trae-value">${esc(access?.apiKeyMasked ?? '—')}</code>
+      <button class="small" type="button" data-action="copy" data-kind="api_key"
+              ${hasKey ? '' : ' disabled'}>复制密钥</button>
+    </div>`;
+
+  const modelsSection = models.length
+    ? `<div class="model-card-list">${models.map((model) => traeModelCard(model, rates[model])).join('')}</div>`
+    : emptyState('还没有可用模型清单', '先到概览页「可用模型」弹窗同步');
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Trae 自定义模型</span>
+        <span class="card-head-spacer"></span>
+        <span class="card-sub">OpenAI Chat Completions</span>
+      </div>
+      ${warn}
+      <div class="trae-fields">
+        ${endpointRow}
+        ${keyRow}
+      </div>
+      ${modelsSection}
+      <div class="wb-hint">在 Trae 中打开「设置 → 模型 → 添加模型 → 自定义模型」：API 格式选 OpenAI Chat Completions，请求地址填上方完整 URL，模型 ID 点击下方模型卡复制，API 密钥填上方密钥。添加时 Trae 会立即请求该地址校验连通性。</div>
+    </div>`;
+}
+
+/** Trae 面板的模型卡：点击复制模型 ID（与可用模型弹窗同款）。 */
+function traeModelCard(model: string, rate: number | undefined): string {
+  return (
+    `<button class="model-card" type="button" data-action="copy-model"` +
+    ` data-model="${esc(model)}" title="点击复制「${esc(model)}」">` +
+    `<span class="model-card-name" title="${esc(model)}">${esc(model)}</span>` +
+    rateLabel(rate) +
+    `</button>`
+  );
 }
 
 /**
