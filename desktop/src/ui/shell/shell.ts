@@ -247,7 +247,15 @@ function playEnter(host: HTMLElement): void {
 // ── 事件 ────────────────────────────────────────────────────────────────
 
 function bindEvents(container: HTMLElement): void {
+  // 账号拖拽结束后浏览器会补发一次 click（落在原行 / 按钮上）：吞掉这一次，避免误触行内按钮。
+  let suppressAccountClick = false;
   container.addEventListener('click', (event) => {
+    if (suppressAccountClick) {
+      suppressAccountClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const origin = event.target as HTMLElement | null;
     // 先看弹窗遮罩：点卡片外面就是「关掉」，这是浮层的通用直觉。
     // 判据写成「命中了 data-modal-dismiss，且点到的不是卡片内部」——
@@ -334,9 +342,19 @@ function bindEvents(container: HTMLElement): void {
     }
   });
 
-  // 账号行拖拽排序（只有顺序轮询模式会渲染 `draggable="true"` 的账号行）。
-  // 落点按目标行的垂直中线判定插到前面还是后面；松手时把完整 id 顺序交给动作层落盘。
-  let dragAccountId: string | null = null;
+  // 账号行拖拽排序（只有顺序轮询模式会渲染带 `data-account-ids` 的账号行）。
+  //
+  // 用 pointer 事件自己实现，不走 HTML5 拖放：Tauri 窗口默认接管原生 drag-drop，
+  // WebView 里的 HTML5 拖放事件会被吞掉，拖不动。落点按目标行垂直中线判定插到前 / 后；
+  // 同一账号的多个来源合并成一行，拖拽时整组（`data-account-ids`）一起移动。
+  const DRAG_THRESHOLD = 4;
+  let dragState: {
+    id: string;
+    pointerId: number;
+    startY: number;
+    active: boolean;
+    row: HTMLElement;
+  } | null = null;
   let dropTarget: { id: string; after: boolean } | null = null;
   const clearDropMark = (): void => {
     container
@@ -344,63 +362,85 @@ function bindEvents(container: HTMLElement): void {
       .forEach((row) => row.classList.remove('is-drop-before', 'is-drop-after'));
   };
   const resetDragState = (): void => {
-    dragAccountId = null;
+    if (dragState?.active) dragState.row.classList.remove('is-dragging');
+    dragState = null;
     dropTarget = null;
     clearDropMark();
-    container
-      .querySelectorAll('.account-row.is-dragging')
-      .forEach((row) => row.classList.remove('is-dragging'));
   };
   const dragRowFrom = (target: EventTarget | null): HTMLElement | null =>
-    (target as HTMLElement | null)?.closest<HTMLElement>('.account-row[draggable="true"]') ?? null;
+    (target as HTMLElement | null)?.closest<HTMLElement>('.account-row[data-account-ids]') ?? null;
 
-  container.addEventListener('dragstart', (event) => {
+  container.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    // 行内按钮 / 输入控件上的按下不启动拖拽
+    if ((event.target as HTMLElement | null)?.closest('button, a, input, select')) return;
     const row = dragRowFrom(event.target);
     if (!row?.dataset.accountId) return;
-    dragAccountId = row.dataset.accountId;
+    dragState = {
+      id: row.dataset.accountId,
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      active: false,
+      row,
+    };
     dropTarget = null;
-    row.classList.add('is-dragging');
-    if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', dragAccountId);
-    }
   });
 
-  container.addEventListener('dragover', (event) => {
-    if (!dragAccountId) return;
-    const row = dragRowFrom(event.target);
-    if (!row?.dataset.accountId || row.dataset.accountId === dragAccountId) {
+  // move / up 挂在 document 上：指针拖出内容区或行被重绘替换时也能收到收尾事件。
+  document.addEventListener('pointermove', (event) => {
+    const state = dragState;
+    if (!state || event.pointerId !== state.pointerId) return;
+    if (!state.active) {
+      if (Math.abs(event.clientY - state.startY) < DRAG_THRESHOLD) return;
+      state.active = true;
+      state.row.classList.add('is-dragging');
+    }
+    event.preventDefault();
+    const over = dragRowFrom(document.elementFromPoint(event.clientX, event.clientY));
+    if (!over?.dataset.accountId || over.dataset.accountId === state.id) {
       clearDropMark();
       dropTarget = null;
       return;
     }
-    event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    const rect = row.getBoundingClientRect();
+    const rect = over.getBoundingClientRect();
     const after = event.clientY > rect.top + rect.height / 2;
     clearDropMark();
-    row.classList.add(after ? 'is-drop-after' : 'is-drop-before');
-    dropTarget = { id: row.dataset.accountId, after };
+    over.classList.add(after ? 'is-drop-after' : 'is-drop-before');
+    dropTarget = { id: over.dataset.accountId, after };
   });
 
-  container.addEventListener('drop', (event) => {
-    if (!dragAccountId) return;
-    event.preventDefault();
-    const moving = dragAccountId;
+  document.addEventListener('pointerup', (event) => {
+    const state = dragState;
+    if (!state || event.pointerId !== state.pointerId) return;
     const target = dropTarget;
+    const active = state.active;
+    const moving = state.id;
     resetDragState();
+    if (!active) return;
+    suppressAccountClick = true;
+    window.setTimeout(() => {
+      suppressAccountClick = false;
+    }, 0);
     if (!target || target.id === moving) return;
-    const ids = (store.get().accounts?.accounts ?? []).map((account) => account.id);
-    const from = ids.indexOf(moving);
+    // 同一账号的多个来源合并成一行：拖拽时整组（组内全部 id）一起移动。
+    const rows = Array.from(
+      container.querySelectorAll<HTMLElement>('.account-row[data-account-ids]'),
+    ).map((row) => ({
+      id: row.dataset.accountId ?? '',
+      ids: (row.dataset.accountIds ?? row.dataset.accountId ?? '')
+        .split(',')
+        .filter(Boolean),
+    }));
+    const from = rows.findIndex((group) => group.id === moving);
     if (from < 0) return;
-    ids.splice(from, 1);
-    const targetIndex = ids.indexOf(target.id);
+    const [movingGroup] = rows.splice(from, 1);
+    const targetIndex = rows.findIndex((group) => group.id === target.id);
     if (targetIndex < 0) return;
-    ids.splice(target.after ? targetIndex + 1 : targetIndex, 0, moving);
-    void reorderAccounts(ids);
+    rows.splice(target.after ? targetIndex + 1 : targetIndex, 0, movingGroup);
+    void reorderAccounts(rows.flatMap((group) => group.ids));
   });
 
-  container.addEventListener('dragend', () => resetDragState());
+  document.addEventListener('pointercancel', () => resetDragState());
 
   // 窗口重新可见 / 重新获得焦点时补一次状态同步。
   //

@@ -6,6 +6,10 @@
 //   * 桌面端 —— 就地使用 IDE 的共享缓存，不复制、也不代续（代续会让两边互相顶掉）；
 //   * 云池 —— 从各云池同步下来的账号，主设备续签并上传、从设备只拉取。
 //
+// 同一账号（同邮箱 + 同服务商 + 同区域）的多个来源合并成一行、标签并排展示；
+// 行内数据取固定来源优先级最高的那条（登录 > 云池 > 桌面端 > kiro-cli），
+// 不随积分刷新跳变；调度仍按各来源自己的 id。
+//
 // 来源标签与状态胶囊同处 `.account-name` 的 22px 固定行高内，不撑高行。
 import { esc, localTime, remainingUntil } from '../../core/format';
 import type { AccountInfo, AccountSource, UsageMode } from '../../core/types';
@@ -44,6 +48,46 @@ const SOURCE_TAG: Record<AccountSource, string> = {
   cloud: '云池',
 };
 
+/** 合并行取哪条来源的数据（数字越小优先级越高）。 */
+const SOURCE_PRIORITY: Record<AccountSource, number> = {
+  login: 0,
+  cloud: 1,
+  desktop: 2,
+  cli: 3,
+};
+
+interface AccountGroup {
+  /** 分组键：同邮箱 + 同服务商 + 同区域。 */
+  key: string;
+  /** 行内数据与「设为优先」指向的主条目。 */
+  primary: AccountInfo;
+  /** 组内全部来源条目（保持列表原顺序）。 */
+  members: AccountInfo[];
+}
+
+/** 同一账号的多个来源合并成一组；未识别到邮箱的账号各自独立成组。 */
+function groupAccounts(accounts: AccountInfo[]): AccountGroup[] {
+  const groups: AccountGroup[] = [];
+  const byKey = new Map<string, AccountGroup>();
+  for (const account of accounts) {
+    const email = account.email?.trim().toLowerCase();
+    const key = email
+      ? `${email}|${account.provider ?? ''}|${account.region ?? ''}`
+      : `id:${account.id}`;
+    let group = byKey.get(key);
+    if (!group) {
+      group = { key, primary: account, members: [] };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.members.push(account);
+    if (SOURCE_PRIORITY[account.source] < SOURCE_PRIORITY[group.primary.source]) {
+      group.primary = account;
+    }
+  }
+  return groups;
+}
+
 function providerName(account: AccountInfo): string {
   switch (account.provider) {
     case 'BuilderId':
@@ -59,7 +103,8 @@ function formatCredits(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
 }
 
-function accountRow(account: AccountInfo, state: AppState, mode: UsageMode): string {
+function accountRow(group: AccountGroup, state: AppState, mode: UsageMode): string {
+  const account = group.primary;
   const sequential = mode === 'sequential';
   const credits =
     account.remainingCredits === null
@@ -79,11 +124,17 @@ function accountRow(account: AccountInfo, state: AppState, mode: UsageMode): str
     ? `到期 ${localTime(account.expiresAt)}（${remainingUntil(account.expiresAt)}）`
     : '';
 
+  // 来源标签：同账号的多个来源并排展示（登录 / kiro-cli / 桌面端 / 云池）
+  const tags = group.members
+    .map((member) => `<span class="pill off">${SOURCE_TAG[member.source]}</span>`)
+    .join('');
+
   // 选中标记只有一种写法（与导航、模型卡同一个「选中」语义）；
   // 不可用则单独一颗警示胶囊 —— 它解释的是「为什么这颗按钮点了可能失败」。
   // 顺序轮询按列表顺序选号，选中与「设为优先」都不参与，所以一并隐藏。
+  const selectedAny = group.members.some((member) => member.selected);
   const badges = [
-    account.selected && !sequential
+    selectedAny && !sequential
       ? '<span class="pill ok"><span class="pill-dot"></span>默认优先</span>'
       : '',
     !account.usable ? '<span class="pill warn"><span class="pill-dot"></span>不可用</span>' : '',
@@ -95,23 +146,28 @@ function accountRow(account: AccountInfo, state: AppState, mode: UsageMode): str
   // 「退出登录」只出现在登录账号上：桌面端归 IDE、CLI 归 kiro-cli，
   // 在这边删掉目录不会让它们退出登录，下一次扫描又会扫回来。
   // 云池账号统一在「云端管理」页管理，本页不提供移除入口。
-  const remove =
-    account.source === 'login' && account.removable
-      ? `<button class="small ghost" data-action="account-remove" data-id="${esc(account.id)}"
+  const loginAccount = group.members.find(
+    (member) => member.source === 'login' && member.removable,
+  );
+  const remove = loginAccount
+    ? `<button class="small ghost" data-action="account-remove" data-id="${esc(loginAccount.id)}"
                ${actionAttrs(state, ACTION.removeAccount)}>退出登录</button>`
-      : '';
+    : '';
   const select =
-    sequential || account.selected
+    sequential || selectedAny
       ? ''
       : `<button class="small" data-action="account-select" data-id="${esc(account.id)}"
                ${actionAttrs(state, ACTION.selectAccount)}>设为优先</button>`;
   // 顺序轮询模式：行首显示拖拽手柄，整行可拖拽重排（事件见 shell.ts）。
+  // 合并行拖拽时整组一起移动：`data-account-ids` 带上组内全部 id。
   const grip = sequential
     ? `<span class="account-grip" title="拖拽调整顺序" aria-hidden="true">${ICON.grip}</span>`
     : '';
-  const selected = account.selected && !sequential;
+  const selected = selectedAny && !sequential;
   const dragAttrs = sequential
-    ? ` draggable="true" data-account-id="${esc(account.id)}"`
+    ? ` data-account-id="${esc(account.id)}" data-account-ids="${esc(
+        group.members.map((member) => member.id).join(','),
+      )}"`
     : '';
 
   return `
@@ -121,17 +177,26 @@ function accountRow(account: AccountInfo, state: AppState, mode: UsageMode): str
       <div class="account-text">
         <div class="account-name">
           <span class="account-label" title="${esc(account.label)}">${esc(account.label)}</span>
-          <span class="pill off">${SOURCE_TAG[account.source]}</span>
+          ${tags}
           ${badges}
         </div>
         <div class="account-meta">
           ${meta.map((item) => `<span>${esc(item)}</span>`).join('<span class="dot">·</span>')}
           ${expiry ? `<span class="dot">·</span><span>${esc(expiry)}</span>` : ''}
         </div>
-        ${account.note ? `<div class="account-note">${esc(account.note)}</div>` : ''}
       </div>
       <div class="account-tools">${select}${remove}</div>
     </div>`;
+}
+
+/** 积分轮询模式按剩余积分倒序展示：积分多的在前，未知积分的排最后。 */
+function byCreditsDesc(left: AccountGroup, right: AccountGroup): number {
+  const a = left.primary.remainingCredits;
+  const b = right.primary.remainingCredits;
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return b - a;
 }
 
 export const accountsView: ViewSpec = {
@@ -151,10 +216,13 @@ export const accountsView: ViewSpec = {
       return note('正在扫描本机的账号…');
     }
     const accounts = state.accounts.accounts;
+    const groups = groupAccounts(accounts);
     const mode = state.accounts.usageMode;
-    const body = accounts.length
-      ? `<div class="account-list">${accounts
-          .map((account) => accountRow(account, state, mode))
+    // 积分轮询：列表按剩余积分倒序展示（调度本身也按积分选号）。
+    if (mode === 'credit') groups.sort(byCreditsDesc);
+    const body = groups.length
+      ? `<div class="account-list">${groups
+          .map((group) => accountRow(group, state, mode))
           .join('')}</div>`
       : emptyState(
           '还没有任何账号',
@@ -166,7 +234,7 @@ export const accountsView: ViewSpec = {
       <div class="card-head">
         <span class="card-title">全部账号</span>
         <span class="card-head-spacer"></span>
-        <span class="card-sub">${accounts.length} 个</span>
+        <span class="card-sub">${groups.length} 个</span>
       </div>
       ${modeSwitch(state, mode)}
       ${body}

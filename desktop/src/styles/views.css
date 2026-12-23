@@ -954,6 +954,13 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--surface-2);
 }
 
+/* 顺序轮询行（带 data-account-ids）整行可拖：抓手光标 + 禁止选中文字，
+   拖拽用 pointer 事件实现（见 shell.ts），不依赖被 Tauri 接管的 HTML5 拖放 */
+.account-row[data-account-ids] {
+  cursor: grab;
+  user-select: none;
+}
+
 /* 拖拽手柄（仅顺序轮询模式渲染）：行首 18px 宽，握感区域够大但不挤账号名 */
 .account-grip {
   display: grid;
@@ -967,6 +974,7 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
 
 .account-row.is-dragging {
   opacity: 0.45;
+  cursor: grabbing;
 }
 
 .account-row.is-dragging .account-grip {
@@ -1039,12 +1047,14 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
 }
 
 .account-name .pill {
+  flex: none;
   height: 18px;
   padding: 0 8px;
   line-height: 16px;
 }
 
 .account-label {
+  min-width: 0;
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
