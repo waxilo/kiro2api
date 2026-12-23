@@ -1,17 +1,16 @@
 // 云端管理（仅主设备池可见）：管理云池里的云端账号与从设备。
 //
 // 一台设备可以同时是多个池的主设备，也可以同时是从设备（从设备池不出现在这里）：
-// 本页只列出 `role === 'master'` 的池，并在多个主设备池之间提供切换。四块内容：
+// 本页只列出 `role === 'master'` 的池，并在多个主设备池之间提供切换。三块内容：
 //   1. 池切换条（有多个主设备池时才显示）；
-//   2. 云池信息：池 UUID / 主设备 / 服务地址 / 上次 ping；
-//   3. 从设备：待审批（同意 / 移除）、已同意（移除）、已移除（重新同意）；
-//   4. 云端账号：列出**该池**的账号并支持从池里删除，以及把本机新登录的账号添加进该池。
+//   2. 从设备：待审批（同意 / 移除）、已同意（移除）、已移除（重新同意）；
+//   3. 云端账号：列出**该池**的账号并支持从池里删除，以及把本机新登录的账号添加进该池。
 import { esc } from '../../core/format';
 import type { AccountInfo, CloudDevice, PoolInfo } from '../../core/types';
 import { ACTION, selectedCloudAddIds, uploadableAccounts } from '../../state/actions';
 import type { AppState } from '../../state/app-state';
 import { ICON } from '../shared/icons';
-import { actionAttrs, kv, kvList, mono, note, tonePill } from '../shared/render';
+import { actionAttrs, note, tonePill } from '../shared/render';
 import type { ViewSpec } from './types';
 
 function formatMs(ms: number | null): string {
@@ -64,7 +63,7 @@ function deviceRow(device: CloudDevice, state: AppState): string {
   } else if (device.status === 'approved') {
     tools = confirming
       ? `<button class="small danger" data-action="cloud-remove-device" data-id="${esc(device.deviceId)}"
-                 ${actionAttrs(state, ACTION.cloudRemoveDevice)}>确认移除（对方下次 ping 将 401）</button>
+                 ${actionAttrs(state, ACTION.cloudRemoveDevice)}>确认移除</button>
          <button class="small ghost" data-action="cloud-remove-cancel">取消</button>`
       : `<button class="small ghost" data-action="cloud-remove-device" data-id="${esc(device.deviceId)}"
                  ${actionAttrs(state, ACTION.cloudRemoveDevice)}>移除</button>`;
@@ -173,17 +172,11 @@ function devicesCard(state: AppState): string {
             : tonePill('ok', '全部已处理')
         }
         <span class="card-head-spacer"></span>
-        <span class="card-sub">名称由设备自报；备注由主设备填写并随 pong 同步给该设备；移除后下一次 ping 返回 401</span>
       </div>
-      ${deviceSection('待审批', pending, state, '没有新的绑定申请。从设备在「云池」页输入本池 UUID 后会出现在这里。')}
+      ${deviceSection('待审批', pending, state, '没有新的绑定申请。')}
       ${deviceSection('已同意', approved, state, '还没有已同意的从设备。')}
       ${removed.length ? deviceSection('已移除', removed, state, '') : ''}
-      ${note(
-        '设备名取自各设备自己的主机名，「备注」由本机填写、只用于识别（例如「张三的 MacBook」）；' +
-          '已同意设备的名称与备注会随 pong 同步给池内各设备。' +
-          '移除后该设备的 ping 会返回 401（device_removed），它会自动解除本池绑定并清掉本池云端账号；' +
-          '需要放行时点「重新同意」，对方下一轮 ping 会自动恢复同步。',
-      )}
+      ${note('备注仅用于识别设备；移除后对方下次 ping 自动解绑，点「重新同意」可恢复。')}
     </div>`;
 }
 
@@ -244,11 +237,11 @@ function accountsCard(state: AppState, pool: PoolInfo): string {
 
   const list = cloud.length
     ? `<div class="account-list">${cloud.map((account) => cloudAccountRow(account, state)).join('')}</div>`
-    : note('该云池里还没有账号。可以在下面把本机「登录的账号」添加进来，或等下一次 ping 同步。');
+    : note('该云池里还没有账号。');
 
   const addArea = candidates.length
     ? `<div class="pool-pick-list">${candidates.map((account) => pickRow(account, selected.has(account.id))).join('')}</div>`
-    : note('本机没有可添加的「登录的账号」。先到「账号」页登录一个账号（桌面端 / kiro-cli 账号不能上传）。');
+    : note('没有可添加的登录账号，请先到「账号」页登录。');
 
   return `
     <div class="card">
@@ -256,7 +249,7 @@ function accountsCard(state: AppState, pool: PoolInfo): string {
         <span class="card-title">云端账号</span>
         ${cloud.length ? tonePill('ok', `${cloud.length} 个`) : ''}
         <span class="card-head-spacer"></span>
-        <span class="card-sub">只显示当前主设备池 · 增删立即生效；该池各设备下一轮 ping 自动同步</span>
+        <span class="card-sub">增删后各设备下一轮 ping 自动同步</span>
       </div>
       ${list}
       <div class="cloud-add">
@@ -272,10 +265,6 @@ function accountsCard(state: AppState, pool: PoolInfo): string {
           </button>
         </div>
       </div>
-      ${note(
-        '添加后这些「登录的账号」会移入该池的云端账号目录，由本机（该池主设备）统一续签并上传；' +
-          '从云池删除会把该账号从当前池里移除，该池各设备下一轮 pong 的列表里不再有它并自动清理本地副本。',
-      )}
     </div>`;
 }
 
@@ -283,7 +272,7 @@ export const cloudView: ViewSpec = {
   id: 'cloud',
   label: '云端管理',
   title: '云端管理',
-  desc: '主设备专属：管理本机作为主设备的云池的云端账号增删、审批从设备绑定申请、移除以拒绝其访问',
+  desc: '管理云端账号与从设备',
 
   head: (state) =>
     masterPools(state).length
@@ -294,35 +283,9 @@ export const cloudView: ViewSpec = {
     if (!state.pool) return note('正在读取云池状态…');
     const masters = masterPools(state);
     if (!masters.length) {
-      return note(
-        '云端管理仅对主设备池开放：只有上传创建云池（或本机是某池主设备）时才能在这里管理该池的云端账号与从设备。',
-      );
+      return note('云端管理仅对主设备池开放。');
     }
     const selected = selectedPool(state)!;
-    const rows = [
-      kv('池 UUID', mono(selected.uuid)),
-      kv('主设备', esc(`${state.pool.deviceName} · ${state.pool.deviceId}`)),
-      kv('服务地址', mono(selected.serverUrl)),
-      kv('上次 ping', esc(formatMs(selected.lastSyncAt))),
-    ];
-    if (selected.note) rows.push(kv('最近结论', esc(selected.note)));
-
-    const infoCard = `
-      <div class="card">
-        <div class="card-head">
-          <span class="card-title">云池</span>
-          ${tonePill('ok', '主设备')}
-          <span class="card-head-spacer"></span>
-          <span class="card-sub">只列出本机为主设备的池；从设备池不在这里展示</span>
-        </div>
-        ${kvList(rows)}
-        <div class="btn-row card-actions">
-          <button data-action="cloud-refresh">刷新数据</button>
-          <button class="ghost" data-action="pool-sync" data-uuid="${esc(selected.uuid)}"
-                  ${actionAttrs(state, ACTION.poolSync)}>立即 ping</button>
-        </div>
-      </div>`;
-
-    return `${poolTabs(state, masters, selected)}${infoCard}${devicesCard(state)}${accountsCard(state, selected)}`;
+    return `${poolTabs(state, masters, selected)}${devicesCard(state)}${accountsCard(state, selected)}`;
   },
 };

@@ -23,6 +23,17 @@ export interface ProxyStatus {
   activeAccountLabel: string | null;
 }
 
+/** 一条最近请求日志（概览页「最近请求」卡），对应 Rust 侧 `request_log::RequestLogEntry`。 */
+export interface RequestLogEntry {
+  /** 记录时刻（Unix 毫秒）。 */
+  ts: number;
+  accountId: string;
+  /** 账号展示名：邮箱 / 云池条目名 / 短 id。 */
+  accountLabel: string;
+  /** 实际解析到的公开模型 id。 */
+  model: string;
+}
+
 /** 账号来源：本应用登录 / 本地 kiro-cli 导入 / Kiro 桌面端共享缓存 / 云池同步。 */
 export type AccountSource = 'login' | 'cli' | 'desktop' | 'cloud';
 

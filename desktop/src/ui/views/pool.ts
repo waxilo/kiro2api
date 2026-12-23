@@ -6,11 +6,11 @@
 //   * 从设备池：输入主设备分享的池 uuid 申请绑定（首次需要该池主设备同意），只定时
 //     ping 拉取最新 token 列表、不续签。
 //
-// 所有池的账号都汇总到「账号」页的「云池」分组（按池隔离目录），本页按池列出每张
-// 绑定卡片，并提供创建 / 绑定新池的入口（可多次）。云端账号列表也只读汇总展示，
-// 管理操作在「云端管理」页（仅主设备池可见）。
+// 所有池的账号都汇总到「账号」页（按来源标签区分，按池隔离目录），本页只按池列出
+// 每张绑定卡片，并提供创建 / 绑定新池的入口（可多次）。管理操作在「云端管理」页
+// （仅主设备池可见）。
 import { esc } from '../../core/format';
-import type { AccountInfo, PoolInfo, PoolStatus } from '../../core/types';
+import type { AccountInfo, PoolInfo } from '../../core/types';
 import { ACTION, selectedPoolUploadIds, uploadableAccounts } from '../../state/actions';
 import type { AppState } from '../../state/app-state';
 import { ICON } from '../shared/icons';
@@ -20,10 +20,6 @@ import type { ViewSpec } from './types';
 function formatMs(ms: number | null): string {
   if (!ms) return '—';
   return new Date(ms).toLocaleString();
-}
-
-function serverInputValue(state: AppState): string {
-  return state.poolServerInput ?? state.pool?.serverUrl ?? '';
 }
 
 function pickRow(account: AccountInfo, checked: boolean): string {
@@ -43,35 +39,6 @@ function pickRow(account: AccountInfo, checked: boolean): string {
     </button>`;
 }
 
-/** 池内设备目录：主设备 + 已同意从设备（名称、角色、备注），随 pong 刷新。 */
-function peersBlock(pool: PoolInfo, deviceId: string): string {
-  if (!pool.peers.length) return '';
-  const rows = pool.peers
-    .map((peer) => {
-      const self = peer.deviceId === deviceId;
-      const master = peer.role === 'master';
-      return `
-        <div class="pool-peer${self ? ' is-self' : ''}">
-          <div class="pool-peer-text">
-            <div class="pool-peer-name">
-              <span title="${esc(peer.name)}">${esc(peer.name)}</span>
-              ${tonePill(master ? 'ok' : 'off', master ? '主设备' : '从设备')}
-              ${self ? tonePill('ok', '本机') : ''}
-            </div>
-            <div class="pool-peer-meta">${esc(peer.deviceId)}${
-              peer.remark ? ` · 备注：${esc(peer.remark)}` : ''
-            }</div>
-          </div>
-        </div>`;
-    })
-    .join('');
-  return `
-    <div class="pool-peers">
-      <div class="pool-peers-head">池内设备 · ${pool.peers.length} 台（名称来自各设备自报，备注由主设备填写）</div>
-      <div class="pool-peer-list">${rows}</div>
-    </div>`;
-}
-
 /** 一张已绑定池的卡片：主设备（可管理 + 续签） / 从设备等待同意 / 从设备正常同步。 */
 function poolCard(state: AppState, pool: PoolInfo): string {
   const isMaster = pool.role === 'master';
@@ -82,9 +49,9 @@ function poolCard(state: AppState, pool: PoolInfo): string {
       : tonePill('ok', '从设备');
 
   let roleText: string;
-  if (isMaster) roleText = '主设备（本机续签并上传，可管理云端账号与从设备）';
-  else if (pool.pending) roleText = '从设备（等待主设备同意）';
-  else roleText = '从设备（仅从云端拉取，不续签）';
+  if (isMaster) roleText = '主设备 · 本机续签上传';
+  else if (pool.pending) roleText = '从设备 · 等待主设备同意';
+  else roleText = '从设备 · 仅拉取';
 
   const rows = [
     kv('池 UUID', mono(pool.uuid)),
@@ -121,15 +88,11 @@ function poolCard(state: AppState, pool: PoolInfo): string {
                         }</button>`;
   }
 
-  const foot = isMaster
-    ? '主设备负责该池云端账号的增删、从设备审批（「云端管理」）以及**续签**：本机保活 / 代理路径发现' +
-      '池里令牌快过期时就地续签，并把新令牌上传回该池，从设备下一轮 ping 拿到最新一份。' +
-      '仅本机解绑会保留服务端池，但本机不再能续签 / 管理它；删除云池会让所有绑定设备失效。'
-    : pool.pending
-      ? '已用池 UUID 提交绑定申请。主设备同意前，本机不会拿到任何云端令牌；' +
-        '同意后下一次 ping（每 2 分钟一轮）会自动把该池账号拉下来。'
-      : '本机定时 ping 该池（每 2 分钟一轮），pong 返回最新 token 列表并落盘；本机不续签该池账号' +
-        ' —— 续签由该池主设备完成后上传云端。若被主设备移除，下一次 ping 会返回 401，本机自动解除该池绑定并清掉该池的云端账号。';
+  const foot = pool.pending
+    ? '通过后自动拉取该池账号。'
+    : isMaster
+      ? ''
+      : '每 2 分钟拉取一次，本机不续签；被移除后自动解绑。';
 
   return `
     <div class="card">
@@ -138,42 +101,10 @@ function poolCard(state: AppState, pool: PoolInfo): string {
         ${rolePill}
         ${isMaster ? tonePill('ok', '本机续签') : ''}
         <span class="card-head-spacer"></span>
-        <span class="card-sub">${
-          isMaster ? '从设备凭池 UUID 申请，需在本机同意' : '账号增删与设备管理由该池主设备负责'
-        }</span>
       </div>
       ${kvList(rows)}
       <div class="btn-row card-actions">${actions}</div>
-      ${peersBlock(pool, state.pool?.deviceId ?? '')}
-      ${note(foot)}
-    </div>`;
-}
-
-function serverCard(state: AppState): string {
-  return `
-    <div class="card">
-      <div class="card-head">
-        <span class="card-title">云池服务</span>
-        <span class="card-head-spacer"></span>
-        <span class="card-sub">远程域名请求 · 服务端见仓库 server/</span>
-      </div>
-      <label class="field is-row">
-        <span>默认服务地址</span>
-        <input id="pool-server-url" type="text" spellcheck="false" placeholder="https://kiro-pool.sloan.dpdns.org"
-               value="${esc(serverInputValue(state))}" />
-      </label>
-      <div class="btn-row card-actions">
-        <button class="ghost" data-action="pool-save-server"
-                ${actionAttrs(state, ACTION.poolSaveServer)}>保存地址</button>
-      </div>
-      ${note(
-        '新建 / 绑定云池时默认走远端域名 <code>https://kiro-pool.sloan.dpdns.org</code>（与 WorkBuddy 助手同一套' +
-          '网关域名模式，服务端仍在仓库 <code>server/</code>，容器接入共享网关 <code>gw_default</code> 后按 Host 转发；' +
-          '远程请求一律走 HTTPS 域名，不依赖本机回环地址）。已绑定的池各自记住自己的服务地址，不受修改影响；' +
-          '本机调试可自行改成 <code>http://127.0.0.1:8787</code>。' +
-          '未绑定云池的账号由本机自己续签；池里的账号只在主设备那台机器续签并上传云端，从设备只拉取。' +
-          '池 UUID 与设备凭据一起决定能不能读到整池令牌。',
-      )}
+      ${foot ? note(foot) : ''}
     </div>`;
 }
 
@@ -186,7 +117,7 @@ function createCard(state: AppState): string {
         .join('')}</div>`
     : note(
         state.accounts
-          ? '还没有可上传的「登录的账号」。请先到「账号」页登录一个账号（桌面端与 kiro-cli 账号不能上传）。'
+          ? '没有可上传的登录账号，请先到「账号」页登录。'
           : '正在扫描本机的账号…',
       );
 
@@ -195,7 +126,6 @@ function createCard(state: AppState): string {
       <div class="card-head">
         <span class="card-title">创建新云池（本机为池主设备）</span>
         <span class="card-head-spacer"></span>
-        <span class="card-sub">服务端颁发池 UUID · 可创建多个池</span>
       </div>
       ${picks}
       <div class="btn-row card-actions">
@@ -205,9 +135,7 @@ function createCard(state: AppState): string {
         </button>
       </div>
       ${note(
-        '只能上传「登录的账号」（由本应用管理的独立凭据）。上传成功后它们会从「登录的账号」移入该池的云端账号，' +
-          '之后由本机（该池主设备）统一续签并上传云端。创建者即主设备，可在「云端管理」里管理该池的云端账号与从设备；' +
-          '把池 UUID 分享给其它设备，对方申请后需要在本机同意。本机已绑定其它池也可继续创建新池。',
+        '上传后账号从「登录」移入该池，由本机续签；把池 UUID 分享给其它设备即可申请绑定。',
       )}
     </div>`;
 }
@@ -218,7 +146,7 @@ function bindCard(state: AppState): string {
       <div class="card-head">
         <span class="card-title">绑定已有云池（本机为该池从设备）</span>
         <span class="card-head-spacer"></span>
-        <span class="card-sub">输入主设备分享的池 UUID · 可绑定多个池</span>
+        <span class="card-sub">输入主设备分享的池 UUID</span>
       </div>
       <label class="field is-row">
         <span>池 UUID</span>
@@ -229,57 +157,7 @@ function bindCard(state: AppState): string {
       <div class="btn-row card-actions">
         <button data-action="pool-bind" ${actionAttrs(state, ACTION.poolBind)}>申请绑定</button>
       </div>
-      ${note(
-        '首次绑定某个池需要该池主设备在「云端管理」里同意：提交后在该池卡片上显示「等待主设备同意」，' +
-          '同意后自动拉取该池账号到「账号 → 云池」并可直接选中给代理用。' +
-          '从设备池的账号不能在本机续签 —— 由该池主设备续签并上传云端，本机只每 2 分钟 ping 一次获取最新 token 列表。' +
-          '同一台设备可以同时绑定多个池（主 / 从都行），账号汇总到「账号」页。',
-      )}
-    </div>`;
-}
-
-function cloudAccountsCard(state: AppState): string {
-  const pools: PoolStatus | null = state.pool;
-  const cloud = (state.accounts?.accounts ?? []).filter((account) => account.source === 'cloud');
-  const rows = cloud.length
-    ? `<div class="account-list">${cloud
-        .map((account) => {
-          const bound = pools?.pools.find((pool) => pool.uuid === account.poolUuid);
-          const poolLabel = account.poolUuid ? `池 ${account.poolUuid.slice(0, 8)}` : '云池';
-          const roleTag = bound ? (bound.role === 'master' ? ' · 主设备' : ' · 从设备') : '';
-          return `
-        <div class="account-row${account.selected ? ' is-selected' : ''}${account.usable ? '' : ' is-stale'}">
-          <span class="account-mark">${ICON.pool}</span>
-          <div class="account-text">
-            <div class="account-name">
-              <span class="account-label" title="${esc(account.label)}">${esc(account.label)}</span>
-              ${account.selected ? '<span class="pill ok"><span class="pill-dot"></span>使用中</span>' : ''}
-              ${account.usable ? '' : '<span class="pill warn"><span class="pill-dot"></span>不可用</span>'}
-            </div>
-            <div class="account-meta">
-              <span>${esc(account.provider ?? account.authMethod ?? 'Kiro 账号')}</span>
-              <span class="dot">·</span><span>${esc(poolLabel + roleTag)}</span>
-              ${account.region ? `<span class="dot">·</span><span>区域 ${esc(account.region)}</span>` : ''}
-              ${account.expiresAt ? `<span class="dot">·</span><span>到期 ${esc(new Date(account.expiresAt).toLocaleString())}</span>` : ''}
-            </div>
-          </div>
-        </div>`;
-        })
-        .join('')}</div>`
-    : note('还没有云端账号：等下一轮 ping，或主设备还没有往池里添加账号。');
-
-  return `
-    <div class="card">
-      <div class="card-head">
-        <span class="card-title">全部池里的账号（汇总）</span>
-        <span class="card-head-spacer"></span>
-        <span class="card-sub">${cloud.length ? `${cloud.length} 个 · ` : ''}多池账号汇总展示，切换在「账号」页</span>
-      </div>
-      ${rows}
-      ${note(
-        '这里汇总展示本机绑定的全部池（主设备池 + 从设备池）的云端账号。主设备池的账号由本机续签并可管理；' +
-          '从设备池的账号只从云端拉取、不能在本机续签。云端账号的增删只在「云端管理」页对本机为主设备的池开放。',
-      )}
+      ${note('首次绑定需主设备同意；通过后自动拉取账号，本机不续签。')}
     </div>`;
 }
 
@@ -287,7 +165,7 @@ export const poolView: ViewSpec = {
   id: 'pool',
   label: '云池',
   title: '云池',
-  desc: '创建 / 绑定多个云池：主设备池由本机续签并上传、可管理云端账号与从设备；从设备池只从云端拉取不续签',
+  desc: '主设备续签上传，从设备只拉取',
 
   head: () => '',
 
@@ -298,7 +176,9 @@ export const poolView: ViewSpec = {
     const pools = state.pool.pools;
     const bound = pools.length
       ? pools.map((pool) => poolCard(state, pool)).join('')
-      : note('还没有绑定任何云池。可以在下面上传账号创建新云池，或输入主设备分享的池 UUID 申请绑定。');
-    return `${bound}${createCard(state)}${bindCard(state)}${serverCard(state)}${cloudAccountsCard(state)}`;
+      : note('还没有绑定云池：在下方创建或申请绑定。');
+    // 本机已有主设备池后不再提供「创建新云池」入口：池已存在，新账号改从「云端管理」添加。
+    const create = pools.some((pool) => pool.role === 'master') ? '' : createCard(state);
+    return `${bound}${create}${bindCard(state)}`;
   },
 };

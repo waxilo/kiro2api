@@ -672,6 +672,69 @@ fn remove_pool_accounts(uuid: &str) -> usize {
     }
 }
 
+/// 让出某个池的账号目录：主设备把账号迁回「登录的账号」（本来就是主设备自己登录的），
+/// 从设备直接删掉（凭据来自主设备，不属于本机登录）。
+/// 返回 `(受影响的账号数, 旧云端 id → 新登录 id)`。
+fn release_pool_accounts(uuid: &str, restore_login: bool) -> (usize, Vec<(String, String)>) {
+    if !restore_login {
+        return (remove_pool_accounts(uuid), Vec::new());
+    }
+    let root = pool_root(uuid);
+    if !root.exists() {
+        return (0, Vec::new());
+    }
+    let mut affected = 0;
+    let mut remapped = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(name) = dir.file_name().and_then(|name| name.to_str()).map(str::to_string) else {
+                continue;
+            };
+            let old_id = format!("cloud:{}:{}", pool_tag(uuid), name);
+            match accounts::restore_login_from_cloud_dir(&dir) {
+                Some(new_id) => {
+                    affected += 1;
+                    remapped.push((old_id, new_id));
+                }
+                None => {
+                    crate::diag::log(&format!(
+                        "[pool] 恢复登录账号失败（池 {}）：{name} 缺少令牌",
+                        pool_tag(uuid)
+                    ));
+                    if fs::remove_dir_all(&dir).is_ok() {
+                        affected += 1;
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+    (affected, remapped)
+}
+
+/// 账号目录让出后的收尾：迁移身份 / 额度缓存，当前选中项指向恢复后的登录账号。
+fn finalize_release(affected: usize, remapped: &[(String, String)]) {
+    for (old_id, new_id) in remapped {
+        if let Err(error) = prefs::migrate_account_cache(old_id, new_id) {
+            crate::diag::log(&format!("[pool] 迁移账号缓存失败：{error}"));
+        }
+    }
+    if let Some(active) = prefs::active_account_pref() {
+        if let Some((_, new_id)) = remapped.iter().find(|(old_id, _)| old_id == &active) {
+            if let Err(error) = prefs::store_active_account(Some(new_id)) {
+                crate::diag::log(&format!("[pool] 恢复后切换当前账号失败：{error}"));
+            }
+        }
+    }
+    if affected > 0 {
+        prefs::clear_account_caches().ok();
+    }
+}
+
 /// 把某池 pong 回来的整池令牌落盘：写有变化的目录，剪掉该池里已经没有的。
 fn apply_snapshot(uuid: &str, items: &[Value]) -> Result<usize, String> {
     let mut keep = HashSet::new();
@@ -1518,10 +1581,8 @@ pub(crate) fn unbind(uuid: String, delete_pool: bool) -> Result<PoolStatus, Stri
             return Err(api_error("删除云池", &resp));
         }
     }
-    let removed = remove_pool_accounts(&uuid);
-    if removed > 0 {
-        prefs::clear_account_caches().ok();
-    }
+    let (affected, remapped) = release_pool_accounts(&uuid, is_master);
+    finalize_release(affected, &remapped);
     update_config(|cfg| {
         cfg.pools.retain(|pool| pool.uuid != uuid);
         Ok(())
@@ -1589,14 +1650,13 @@ fn apply_ping_ok(uuid: &str, body: &Value) -> Result<PoolStatus, String> {
 }
 
 /// 解绑 / 被移除：只清这个池的本机云端账号与绑定配置，不影响其它池。
+/// 主设备的账号迁回「登录的账号」，从设备的账号直接删除。
 fn detach_pool(uuid: &str, note: &str) -> PoolStatus {
-    if !load_config().pools.iter().any(|pool| pool.uuid == uuid) {
+    let Some(binding) = load_config().pools.iter().find(|pool| pool.uuid == uuid).cloned() else {
         return status();
-    }
-    let removed = remove_pool_accounts(uuid);
-    if removed > 0 {
-        prefs::clear_account_caches().ok();
-    }
+    };
+    let (affected, remapped) = release_pool_accounts(uuid, binding.is_master());
+    finalize_release(affected, &remapped);
     crate::diag::log(&format!("[pool] {note}（池 {}）", pool_tag(uuid)));
     let _ = update_config(|cfg| {
         cfg.pools.retain(|pool| pool.uuid != uuid);
@@ -1901,7 +1961,7 @@ pub(crate) fn add_items(uuid: String, account_ids: Vec<String>) -> Result<PoolSt
 
 /// 主设备：从指定池里删除一个账号（按 key），同时清掉本机该池的对应目录。
 /// 从设备的账号删除请求在 `accounts::remove` 里就会被拒；这里再守一道。
-pub(crate) fn remove_item(uuid: &str, key: &str) -> Result<PoolStatus, String> {
+pub(crate) fn remove_item(uuid: &str, key: &str) -> Result<Option<String>, String> {
     let key = key.trim();
     if key.is_empty() {
         return Err("账号标识为空".to_string());
@@ -1921,8 +1981,24 @@ pub(crate) fn remove_item(uuid: &str, key: &str) -> Result<PoolStatus, String> {
         return Err(api_error("从云池删除账号", &resp));
     }
     let dir = cloud_dir(uuid, key);
+    let old_id = cloud_id(uuid, key);
+    let mut restored = None;
     if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
+        match accounts::restore_login_from_cloud_dir(&dir) {
+            Some(new_id) => {
+                if let Err(error) = prefs::migrate_account_cache(&old_id, &new_id) {
+                    crate::diag::log(&format!("[pool] 迁移账号缓存失败：{error}"));
+                }
+                restored = Some(new_id);
+            }
+            None => {
+                crate::diag::log(&format!(
+                    "[pool] 恢复登录账号失败（池 {}）：{key} 缺少令牌",
+                    pool_tag(uuid)
+                ));
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
     }
     let _ = update_config(|cfg| {
         if let Some(pool) = cfg.pool_mut(uuid) {
@@ -1930,7 +2006,7 @@ pub(crate) fn remove_item(uuid: &str, key: &str) -> Result<PoolStatus, String> {
         }
         Ok(())
     });
-    Ok(status())
+    Ok(restored)
 }
 
 // ── Tauri 命令 ────────────────────────────────────────────────────────────
@@ -1938,16 +2014,6 @@ pub(crate) fn remove_item(uuid: &str, key: &str) -> Result<PoolStatus, String> {
 #[tauri::command]
 pub fn k2a_pool_status() -> PoolStatus {
     status()
-}
-
-#[tauri::command]
-pub fn k2a_pool_set_server(server_url: String) -> Result<PoolStatus, String> {
-    let base = normalize_base(&server_url)?;
-    update_config(|cfg| {
-        cfg.server_url = base;
-        Ok(())
-    })?;
-    Ok(status())
 }
 
 #[tauri::command]

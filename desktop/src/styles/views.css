@@ -1211,65 +1211,7 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
   min-width: 0;
 }
 
-/* 从设备 / 主设备可见的池内设备目录 */
-.pool-peer-list {
-  display: grid;
-  gap: var(--s-xs);
-}
-
-.pool-peer {
-  display: flex;
-  align-items: center;
-  gap: var(--s-sm);
-  padding: 9px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--r-lg);
-  background: var(--surface-2);
-}
-
-.pool-peer.is-self {
-  border-color: color-mix(in srgb, var(--success) 30%, transparent);
-}
-
-.pool-peer-text {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.pool-peer-name {
-  display: flex;
-  align-items: center;
-  gap: var(--s-xs);
-  font-size: var(--t-body);
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.pool-peer-name > span:first-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pool-peer-meta {
-  font-size: var(--t-caption);
-  color: var(--ink-subtle);
-  overflow-wrap: anywhere;
-}
-
-/* 云池卡片里的设备目录块与云端管理的池切换条 */
-.pool-peers {
-  display: grid;
-  gap: var(--s-xs);
-  margin-top: var(--s-sm);
-}
-
-.pool-peers-head {
-  font-size: var(--t-caption);
-  color: var(--ink-subtle);
-}
-
+/* 云端管理的池切换条 */
 .cloud-pool-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -1298,4 +1240,55 @@ button.filter-clear:hover:not(:disabled):not([aria-disabled='true']) {
 
 .cloud-pool-tab-meta {
   color: var(--ink-subtle);
+}
+
+/* 最近请求日志：时间 / 账号 / 模型三列；列表限高内滚，条数再多也不拉长页面 */
+.log-list {
+  display: grid;
+  gap: var(--s-xs);
+  max-height: 300px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.log-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--s-sm);
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  font-size: var(--t-caption);
+}
+
+.log-time {
+  color: var(--ink-subtle);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.log-account,
+.log-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-account {
+  color: var(--ink);
+}
+
+.log-model {
+  color: var(--ink-muted);
+}
+
+@media (max-width: 720px) {
+  .log-row {
+    grid-template-columns: 100px minmax(0, 1fr);
+  }
+
+  .log-model {
+    grid-column: 2;
+  }
 }

@@ -392,6 +392,19 @@ pub(crate) fn remove_account_usage(id: &str) -> Result<(), String> {
     })
 }
 
+/// 账号 id 发生变化（云端账号恢复为本地登录账号）：把身份缓存与额度快照迁到新 id。
+pub(crate) fn migrate_account_cache(old_id: &str, new_id: &str) -> Result<(), String> {
+    update_config(|config| {
+        if let Some(identity) = config.account_identities.remove(old_id) {
+            config.account_identities.insert(new_id.to_string(), identity);
+        }
+        if let Some(usage) = config.account_usages.remove(old_id) {
+            config.account_usages.insert(new_id.to_string(), usage);
+        }
+        Ok(())
+    })
+}
+
 /// Unix 毫秒 → UTC 的 RFC3339（秒级，`Z` 结尾）。前端会转成本地时区再展示。
 pub(crate) fn ms_to_iso(ms: i64) -> Option<String> {
     chrono::DateTime::from_timestamp_millis(ms)

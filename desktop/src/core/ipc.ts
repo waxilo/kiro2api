@@ -23,6 +23,7 @@ import type {
   PreferencesState,
   ProxyAccess,
   ProxyStatus,
+  RequestLogEntry,
   RevealTarget,
   SidecarStatus,
   UpdateSourceState,
@@ -49,6 +50,8 @@ export const backend = {
    * 数字自己更新了一下，而不是一片空白等联网。
    */
   cachedUsage: () => invoke<UsageInfo | null>('k2a_cached_usage'),
+  /** 最近请求日志（进程内环形缓冲，最新在前，最多 200 条）。 */
+  requestLog: () => invoke<RequestLogEntry[]>('k2a_request_log'),
 
   // ── 代理生命周期 ──────────────────────────────────────────────────────
   start: (port?: number) => invoke<ProxyStatus>('k2a_start', { port: port ?? null }),
@@ -69,9 +72,6 @@ export const backend = {
   // ── 云池（多池：可同时是主设备 / 从设备） ─────────────────────────────
   /** 读云池状态（全部绑定池，本地读取，不发网络请求）。 */
   poolStatus: () => invoke<PoolStatus>('k2a_pool_status'),
-  /** 保存默认云池服务地址（新建 / 绑定新池时用）。 */
-  setPoolServer: (serverUrl: string) =>
-    invoke<PoolStatus>('k2a_pool_set_server', { serverUrl }),
   /** 上传选中的「登录的账号」创建新云池：服务端颁发池 uuid，本机成为该池主设备。 */
   uploadPool: (accountIds: string[], serverUrl: string | null) =>
     invoke<PoolStatus>('k2a_pool_upload', { accountIds, serverUrl }),

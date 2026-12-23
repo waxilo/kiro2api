@@ -3126,6 +3126,12 @@ impl RequestPlan {
             model_schema.as_ref(),
         )
         .map_err(PrepFailure::Client)?;
+        // 为某账号准备好出站请求即视为「本次真正用了这个账号」：记一条最近请求日志。
+        crate::request_log::record(
+            &account_id,
+            &auth.sso_cache_dir,
+            &kiro_model_to_public_model_id(&kiro_model),
+        );
         Ok(PreparedAttempt {
             account_id,
             responses_channel: super::upstream_responses::uses_responses_channel(&kiro_model),

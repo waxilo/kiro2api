@@ -16,6 +16,7 @@ import type {
   ModelsState,
   PoolStatus,
   ProxyStatus,
+  RequestLogEntry,
   RevealTarget,
   SidecarProgress,
   SidecarStatus,
@@ -67,7 +68,6 @@ export const ACTION = {
   selectAccount: '切换账号',
   removeAccount: '移除账号',
   identifyAccount: '识别账号',
-  poolSaveServer: '保存云池地址',
   poolUpload: '上传到云池',
   poolBind: '绑定云池',
   poolSync: 'ping 云池',
@@ -118,7 +118,6 @@ const ACTION_SCOPE: Record<string, Scope> = {
   [ACTION.poolBind]: 'global',
   [ACTION.poolUnbind]: 'global',
   [ACTION.poolDelete]: 'global',
-  [ACTION.poolSaveServer]: 'global',
   [ACTION.poolSync]: 'scoped',
   // 云端管理（仅主设备）：账号增删与设备审批都会改服务端池状态
   [ACTION.cloudAddAccounts]: 'global',
@@ -157,6 +156,8 @@ export function navigate(view: ViewId): void {
   // 进入三方接入分区时拉一次扫描：两份配置用户随时可能手改，每次进分区都读一遍盘
   // （纯本地小文件），看到的一定是当下的状态。
   if (view === 'thirdparty') void loadThirdPartyScans();
+  // 概览页的「最近请求」日志：首屏切换回来时补一次（之后靠 log://request 事件增量更新）
+  if (view === 'overview') void loadRequestLog();
   // 账号同理：用户可能刚在 IDE / 终端里登录过，进分区就重新扫一遍
   if (view === 'accounts') void loadAccounts();
   // 云池页需要云池状态 + 账号清单（上传候选 / 云端账号）；读取都是本地的
@@ -282,6 +283,17 @@ async function loadAccounts(): Promise<void> {
 /** 本会话里已经试过识别的账号。失败不重试：进一次账号页就等一轮 30 秒太贵。 */
 const identified = new Set<string>();
 
+/**
+ * 拉取最近请求日志（进程内内存，纯本地）。读失败按空表处理、不提示 —— 它只是展示。
+ */
+async function loadRequestLog(): Promise<void> {
+  try {
+    store.set({ requestLog: await backend.requestLog() });
+  } catch {
+    store.set({ requestLog: [] });
+  }
+}
+
 // ── 云池 ──────────────────────────────────────────────────────────────────
 
 /**
@@ -384,10 +396,6 @@ export function selectedCloudAddIds(state: AppState): string[] {
   return uploadableAccounts(state).map((account) => account.id);
 }
 
-export function setPoolServerInput(value: string): void {
-  store.set({ poolServerInput: value });
-}
-
 export function setPoolBindUuid(value: string): void {
   store.set({ poolBindUuid: value });
 }
@@ -438,17 +446,6 @@ export function cancelCloudRemark(): void {
   store.set({ cloudRemarkEdit: null });
 }
 
-export async function savePoolServer(): Promise<void> {
-  const state = store.get();
-  const raw = (state.poolServerInput ?? state.pool?.serverUrl ?? '').trim();
-  await run(ACTION.poolSaveServer, async () => {
-    const next = await backend.setPoolServer(raw);
-    applyPool(next);
-    store.set({ poolServerInput: null });
-    feedback.toast('默认云池服务地址已保存');
-  });
-}
-
 export async function uploadToPool(): Promise<void> {
   const state = store.get();
   const ids = selectedPoolUploadIds(state);
@@ -458,11 +455,10 @@ export async function uploadToPool(): Promise<void> {
   }
   const before = new Set((state.pool?.pools ?? []).map((pool) => pool.uuid));
   await run(ACTION.poolUpload, async () => {
-    const raw = (state.poolServerInput ?? state.pool?.serverUrl ?? '').trim();
-    const next = await backend.uploadPool(ids, raw || null);
+    const next = await backend.uploadPool(ids, null);
     applyPool(next);
     const created = next.pools.find((pool) => !before.has(pool.uuid));
-    store.set({ poolUploadSelected: null, poolServerInput: null });
+    store.set({ poolUploadSelected: null });
     await loadAccounts();
     feedback.toast(created ? `云池已创建（本机为主设备）：${created.uuid}` : '云池已创建');
   });
@@ -475,10 +471,8 @@ export async function bindToPool(): Promise<void> {
     return;
   }
   await run(ACTION.poolBind, async () => {
-    const state = store.get();
-    const raw = (state.poolServerInput ?? state.pool?.serverUrl ?? '').trim();
-    const next = await backend.bindPool(uuid, raw || null);
-    store.set({ poolBindUuid: '', poolServerInput: null });
+    const next = await backend.bindPool(uuid, null);
+    store.set({ poolBindUuid: '' });
     applyPool(next);
     await loadAccounts();
     const bound = next.pools.find((pool) => pool.uuid === uuid);
@@ -745,6 +739,8 @@ export async function refresh(): Promise<void> {
     announceSidecarHint();
     // 正在看「三方接入」分区时，把两份扫描也带上：它们同样只读本地盘。
     if (store.get().view === 'thirdparty') await loadThirdPartyScans();
+    // 概览页的最近请求日志同理（纯内存读取，首屏/刷新时补一次）。
+    if (store.get().view === 'overview') await loadRequestLog();
     // 账号页同理：扫描结果里带「哪个在用」，状态一变选中标记就可能过期
     if (store.get().view === 'accounts') await loadAccounts();
   } catch (error) {
@@ -1395,10 +1391,6 @@ export async function dispatch(action: string, dataset: DOMStringMap): Promise<v
     }
 
     // ── 云池 ────────────────────────────────────────────────────────────
-    case 'pool-save-server':
-      await savePoolServer();
-      return;
-
     case 'pool-upload':
       await uploadToPool();
       return;
@@ -1594,6 +1586,12 @@ export async function bindBackendEvents(): Promise<void> {
     const { view, cloudPoolUuid } = store.get();
     if (view === 'accounts' || view === 'pool' || view === 'cloud') void loadAccounts();
     if (view === 'cloud' && cloudPoolUuid) void loadCloudDevices();
+  });
+
+  // 每条新请求日志由后端推送：插到最前并保持 200 条上限（与后端缓冲一致）。
+  await listen<RequestLogEntry>('log://request', (event) => {
+    const next = [event.payload, ...store.get().requestLog].slice(0, 200);
+    store.set({ requestLog: next });
   });
 
   // 缓存被后台刷新替换：直接把新值写进 store，不重新拉一遍。

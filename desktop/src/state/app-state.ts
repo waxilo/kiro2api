@@ -16,6 +16,7 @@ import type {
   PreferencesState,
   ProxyAccess,
   ProxyStatus,
+  RequestLogEntry,
   SidecarProgress,
   SidecarStatus,
   UpdateState,
@@ -52,6 +53,8 @@ export const MODAL_IDS = ['models', 'usage', 'login'] as const;
 export type ModalId = (typeof MODAL_IDS)[number];
 
 export interface AppState {
+  /** 最近请求日志（最新在前，最多 200 条；仅内存，重启清空）。 */
+  requestLog: RequestLogEntry[];
   /** 当前分区。 */
   view: ViewId;
   /**
@@ -72,8 +75,6 @@ export interface AppState {
   accounts: AccountsView | null;
   /** 云池状态（多池聚合）；null = 还没读过（首次进入「云池」分区时拉取）。 */
   pool: PoolStatus | null;
-  /** 默认云池服务地址输入框；null = 跟随池状态里的 serverUrl。 */
-  poolServerInput: string | null;
   /** 绑定已有池时输入的 uuid。 */
   poolBindUuid: string;
   /** 上传到云池时勾选的账号 id；null = 默认全选可上传的登录账号。 */
@@ -259,11 +260,11 @@ const INITIAL_UPDATE: UpdateState = {
 
 export const store = createStore<AppState>({
   view: 'overview',
+  requestLog: [],
   modal: null,
   status: null,
   accounts: null,
   pool: null,
-  poolServerInput: null,
   poolBindUuid: '',
   poolUploadSelected: null,
   poolConfirmDelete: null,

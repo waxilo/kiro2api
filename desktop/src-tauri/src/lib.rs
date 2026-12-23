@@ -21,6 +21,7 @@ mod codex_restart;
 mod accounts;
 mod kiro;
 mod pool;
+mod request_log;
 mod routing;
 
 use kiro::KiroProxyState;
@@ -132,7 +133,6 @@ pub fn run() {
             accounts::k2a_account_identify,
             accounts::k2a_account_remove,
             pool::k2a_pool_status,
-            pool::k2a_pool_set_server,
             pool::k2a_pool_upload,
             pool::k2a_pool_bind,
             pool::k2a_pool_unbind,
@@ -154,6 +154,7 @@ pub fn run() {
             kiro::k2a_reset_key,
             kiro::k2a_usage,
             kiro::k2a_refresh_token,
+            request_log::k2a_request_log,
             kiro::k2a_reveal,
             kiro::k2a_sidecar_status,
             kiro::k2a_sidecar_install,

@@ -707,7 +707,17 @@ pub(crate) fn remove(id: &str) -> Result<(), String> {
             .as_ref()
             .and_then(|meta| meta.pool_uuid.clone())
             .ok_or_else(|| "云端账号缺少所属池标识，无法从池中删除".to_string())?;
-        crate::pool::remove_item(&uuid, &key)?;
+        let restored = crate::pool::remove_item(&uuid, &key)?;
+        if let Some(new_id) = restored {
+            // 凭据已迁回「登录的账号」：保留本地登录，只把它从云池里摘掉
+            if prefs::active_account_pref().as_deref() == Some(id) {
+                prefs::store_active_account(Some(&new_id))?;
+            }
+            crate::diag::log(&format!(
+                "[accounts] 已从云池移除账号 {id}，本地凭据保留为 {new_id}"
+            ));
+            return Ok(());
+        }
         if prefs::active_account_pref().as_deref() == Some(id) {
             prefs::store_active_account(None)?;
         }
@@ -796,17 +806,6 @@ pub(crate) fn describe(account: &AccountInfo) -> String {
 /// 新登录账号的目录：`accounts/login/<clientId 哈希>`。
 pub(crate) fn login_dir(hash: &str) -> PathBuf {
     paths::accounts_root().join("login").join(hash)
-}
-
-/// 登录成功后补一份自述文件（记录创建时刻，便于将来排查「这是哪次登录」）。
-pub(crate) fn record_login(dir: &Path) -> Result<(), String> {
-    write_meta(
-        dir,
-        AccountMeta {
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
-            ..Default::default()
-        },
-    )
 }
 
 // ── 扫描 ────────────────────────────────────────────────────────────────
@@ -1176,6 +1175,119 @@ fn write_meta(dir: &Path, meta: AccountMeta) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("创建账号目录失败：{e}"))?;
     let payload = serde_json::to_value(&meta).map_err(|e| format!("序列化账号信息失败：{e}"))?;
     cli_bridge::write_secret_file(&dir.join(META_FILE), &payload)
+}
+
+/// 登录成功后补一份自述文件（记录创建时刻，便于将来排查「这是哪次登录」）。
+pub(crate) fn record_login(dir: &Path) -> Result<(), String> {
+    write_meta(
+        dir,
+        AccountMeta {
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            ..Default::default()
+        },
+    )
+}
+
+/// 把 `accounts/cloud/<池tag>/<key哈希>/` 迁回 `accounts/login/<clientIdHash>/`。
+///
+/// 主设备删除云池 / 仅本机解绑 / 从池里移除账号时调用：这些凭据本来就是主设备自己
+/// 登录的，池没了应该回到「登录的账号」，而不是跟着目录一起删掉。
+/// 目标登录目录已存在时比较令牌到期时间，保留更新的一份（不覆盖更新的 refreshToken 链）。
+/// 返回恢复后的账号 id（`login:<hash>`）；目录里没有令牌时返回 `None`。
+pub(crate) fn restore_login_from_cloud_dir(cloud_dir: &Path) -> Option<String> {
+    restore_login_from_cloud_dir_in(&paths::accounts_root().join("login"), cloud_dir)
+}
+
+fn token_expiry_ms(token: &Value) -> Option<i64> {
+    token
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .and_then(crate::kiro::auth::parse_expiry_ms)
+}
+
+fn restore_login_from_cloud_dir_in(login_root: &Path, cloud_dir: &Path) -> Option<String> {
+    let token = read_json(&cloud_dir.join(TOKEN_FILE))?;
+    let hash = token
+        .get("clientIdHash")
+        .and_then(Value::as_str)
+        .filter(|hash| !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_string)
+        .or_else(|| {
+            cloud_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })?;
+    let dest = login_root.join(&hash);
+    let created_at_ms = read_json(&cloud_dir.join(META_FILE))
+        .and_then(|meta| meta.get("createdAtMs").and_then(Value::as_i64))
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+
+    if dest.exists() {
+        let existing = read_json(&dest.join(TOKEN_FILE));
+        let existing_ms = existing.as_ref().and_then(token_expiry_ms);
+        let incoming_ms = token_expiry_ms(&token);
+        let take_incoming = match (existing_ms, incoming_ms) {
+            (Some(old), Some(new)) => new > old,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if take_incoming {
+            if let Err(error) = install_login_files(&dest, &hash, cloud_dir, &token) {
+                crate::diag::log(&format!("[accounts] 恢复登录账号失败（{hash}）：{error}"));
+                return None;
+            }
+            if let Err(error) = write_meta(
+                &dest,
+                AccountMeta {
+                    created_at_ms,
+                    ..Default::default()
+                },
+            ) {
+                crate::diag::log(&format!("[accounts] 重写登录账号元信息失败（{hash}）：{error}"));
+            }
+        }
+        let _ = fs::remove_dir_all(cloud_dir);
+        return Some(format!("login:{hash}"));
+    }
+
+    if fs::create_dir_all(login_root).is_err() {
+        return None;
+    }
+    if fs::rename(cloud_dir, &dest).is_err() {
+        // 跨设备 / 被占用时退回复制，再删原目录
+        if let Err(error) = install_login_files(&dest, &hash, cloud_dir, &token) {
+            crate::diag::log(&format!("[accounts] 恢复登录账号失败（{hash}）：{error}"));
+            return None;
+        }
+        let _ = fs::remove_dir_all(cloud_dir);
+    }
+    if let Err(error) = write_meta(
+        &dest,
+        AccountMeta {
+            created_at_ms,
+            ..Default::default()
+        },
+    ) {
+        crate::diag::log(&format!("[accounts] 重写登录账号元信息失败（{hash}）：{error}"));
+    }
+    Some(format!("login:{hash}"))
+}
+
+/// 把云端目录里的令牌与同哈希注册文件写进登录目录（目标已存在时覆盖）。
+fn install_login_files(
+    dest: &Path,
+    hash: &str,
+    src_dir: &Path,
+    token: &Value,
+) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| format!("创建登录账号目录失败：{e}"))?;
+    cli_bridge::write_secret_file(&dest.join(TOKEN_FILE), token)?;
+    if let Some(registration) = read_json(&src_dir.join(format!("{hash}.json"))) {
+        cli_bridge::write_secret_file(&dest.join(format!("{hash}.json")), &registration)?;
+    }
+    Ok(())
 }
 
 // ── Tauri 命令 ──────────────────────────────────────────────────────────
@@ -1875,6 +1987,88 @@ mod tests {
         let plain: AccountMeta =
             serde_json::from_str(r#"{"poolKey":"bob@example.com"}"#).unwrap();
         assert!(!plain.invalid, "旧版 account.json 没有 invalid 字段时默认可用");
+    }
+
+    #[test]
+    fn restore_cloud_dir_moves_to_login_and_clears_pool_meta() {
+        let root = TempDir::new("restore-cloud");
+        let login_root = root.path().join("login");
+        let cloud_dir = root.path().join("cloud/pool/key");
+        root.write("cloud/pool/key/kiro-auth-token.json", &token("a1b2c3d4", 30));
+        root.write("cloud/pool/key/a1b2c3d4.json", &registration());
+        root.write(
+            "cloud/pool/key/account.json",
+            &json!({
+                "createdAtMs": 111,
+                "poolUuid": "pool-a",
+                "poolKey": "alice@example.com",
+                "invalid": true,
+            }),
+        );
+
+        let id = restore_login_from_cloud_dir_in(&login_root, &cloud_dir).unwrap();
+        assert_eq!(id, "login:a1b2c3d4");
+        assert!(!cloud_dir.exists(), "云端目录应被迁走");
+        let dest = login_root.join("a1b2c3d4");
+        let meta = read_meta(&dest).unwrap();
+        assert_eq!(meta.created_at_ms, 111, "创建时刻保留");
+        assert!(meta.pool_uuid.is_none(), "池字段应清掉");
+        assert!(meta.pool_key.is_none());
+        assert!(!meta.invalid);
+        assert!(dest.join("a1b2c3d4.json").exists(), "注册文件跟着迁走");
+        assert_eq!(read_json(&dest.join(TOKEN_FILE)).unwrap()["accessToken"], "AT");
+    }
+
+    #[test]
+    fn restore_cloud_dir_prefers_newer_token_when_login_dir_exists() {
+        let root = TempDir::new("restore-newer");
+        let login_root = root.path().join("login");
+        // 已有登录目录更旧 → 用云端更晚到期的令牌覆盖
+        let mut old_token = token("b1c2d3e4", 10);
+        old_token["accessToken"] = json!("OLD_AT");
+        root.write("login/b1c2d3e4/kiro-auth-token.json", &old_token);
+        root.write("login/b1c2d3e4/account.json", &json!({ "createdAtMs": 1 }));
+        root.write("cloud/p1/keyb/kiro-auth-token.json", &token("b1c2d3e4", 60));
+        root.write("cloud/p1/keyb/b1c2d3e4.json", &registration());
+        root.write(
+            "cloud/p1/keyb/account.json",
+            &json!({ "createdAtMs": 2, "poolUuid": "p1" }),
+        );
+        let cloud = root.path().join("cloud/p1/keyb");
+        assert_eq!(
+            restore_login_from_cloud_dir_in(&login_root, &cloud).unwrap(),
+            "login:b1c2d3e4"
+        );
+        assert!(!cloud.exists());
+        assert_eq!(
+            read_json(&login_root.join("b1c2d3e4/kiro-auth-token.json")).unwrap()["accessToken"],
+            "AT"
+        );
+        assert_eq!(read_meta(&login_root.join("b1c2d3e4")).unwrap().created_at_ms, 2);
+
+        // 已有登录目录更新 → 保留原登录令牌，仍清掉云端目录
+        let cloud2 = root.path().join("cloud/p1/keyc");
+        let mut stale = token("c1d2e3f4", 5);
+        stale["accessToken"] = json!("STALE_AT");
+        root.write("login/c1d2e3f4/kiro-auth-token.json", &token("c1d2e3f4", 90));
+        root.write("cloud/p1/keyc/kiro-auth-token.json", &stale);
+        assert_eq!(
+            restore_login_from_cloud_dir_in(&login_root, &cloud2).unwrap(),
+            "login:c1d2e3f4"
+        );
+        assert!(!cloud2.exists());
+        assert_eq!(
+            read_json(&login_root.join("c1d2e3f4/kiro-auth-token.json")).unwrap()["accessToken"],
+            "AT"
+        );
+    }
+
+    #[test]
+    fn restore_cloud_dir_without_token_returns_none() {
+        let root = TempDir::new("restore-none");
+        let cloud = root.path().join("cloud/p1/keyd");
+        fs::create_dir_all(&cloud).unwrap();
+        assert!(restore_login_from_cloud_dir_in(&root.path().join("login"), &cloud).is_none());
     }
 
     /// 用 CLI 库造一个候选账号（副本目录可以还不存在）。

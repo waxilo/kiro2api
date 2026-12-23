@@ -26,7 +26,6 @@ import {
   setLoginField,
   setModelFilter,
   setPoolBindUuid,
-  setPoolServerInput,
   setWorkbuddyFilter,
   useFeedback,
 } from '../../state/actions';
@@ -279,7 +278,6 @@ function bindEvents(container: HTMLElement): void {
     const target = event.target as HTMLInputElement;
     if (target.id === 'login-start-url') setLoginField('startUrl', target.value);
     else if (target.id === 'login-region') setLoginField('region', target.value);
-    else if (target.id === 'pool-server-url') setPoolServerInput(target.value);
     else if (target.id === 'pool-bind-uuid') setPoolBindUuid(target.value);
     else if (target.id === 'cloud-remark-input') setCloudRemarkInput(target.value);
   });

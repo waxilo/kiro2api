@@ -1,7 +1,7 @@
-// 概览：一屏之内回答「现在能不能用、接入地址是什么、还剩多少」。
+// 概览：一屏之内回答「现在能不能用、还剩多少、最近在用什么」。
 //
 // 这一页是唯一允许汇总别处分区信息的地方 —— 它是入口，用户第一眼就在这里。
-// 因此刻意只放**结论**（跑了没有、接入地址、两个关键数字）。
+// 因此刻意只放**结论**（跑了没有、两个关键数字、最近请求）。
 //
 // 唯一写在这里的「设置」是默认推理与上下文：它们不改任何地址，只决定每个请求
 // 有多贵、多慢，和「额度已用」是同一类读数 —— 开屏核对一眼、改完看旁边额度在动。
@@ -9,27 +9,49 @@
 // 两个数字的细节不再各占一个分区，而是点开就地的弹窗（见 `ui/modals`）：
 // 「可用模型」「额度已用」本质上都是只读的、看一眼就关的东西，为它们单开页面等于让用户
 // 看完还得自己点回概览；放进弹窗，上下文（服务跑没跑、地址是什么）始终在旁边。
-import { esc, localTime, money2, percent4, remainingUntil } from '../../core/format';
+import { esc, money2, percent4 } from '../../core/format';
 import type { PrefChoice } from '../../core/types';
 import { ACTION } from '../../state/actions';
 import { isPending, summarizeStatus, type AppState } from '../../state/app-state';
-import { actionAttrs, note, statTile, statusPill, tonePill, kvList, kv, swapLabel } from '../shared/render';
+import { actionAttrs, note, statTile, statusPill, tonePill, swapLabel } from '../shared/render';
 import { ICON } from '../shared/icons';
 import type { ViewSpec } from './types';
 
-/** 一行接入地址：协议名 + 地址 + 复制。 */
-function endpointRow(name: string, url: string, kind: string, canCopy: boolean): string {
+/** 日志时间：`12-23 15:04:22`（本地时区，秒级足够区分同一会话的连续请求）。 */
+function logTime(ms: number): string {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return '—';
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return (
+    `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  );
+}
+
+/** 最近请求日志卡：时间 · 账号 · 模型（仅本次运行，最新在前，最多 200 条）。 */
+function requestLogCard(state: AppState): string {
+  const rows = state.requestLog;
+  const body = rows.length
+    ? `<div class="log-list">${rows
+        .map(
+          (row) => `
+        <div class="log-row">
+          <span class="log-time">${esc(logTime(row.ts))}</span>
+          <span class="log-account" title="${esc(row.accountLabel)}">${esc(row.accountLabel)}</span>
+          <code class="log-model" title="${esc(row.model)}">${esc(row.model)}</code>
+        </div>`,
+        )
+        .join('')}</div>`
+    : note('还没有请求记录');
   return `
-    <li class="endpoint-row">
-      <span class="endpoint-name">${esc(name)}</span>
-      ${
-        url
-          ? `<code class="endpoint-url">${esc(url)}</code>`
-          : '<span class="endpoint-url is-empty">启动代理后显示</span>'
-      }
-      <button class="small" data-action="copy" data-kind="${kind}"
-              ${canCopy && url ? '' : 'disabled'}>复制</button>
-    </li>`;
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">最近请求</span>
+        <span class="card-head-spacer"></span>
+        <span class="card-sub">本次运行 · ${rows.length} 条</span>
+      </div>
+      ${body}
+    </div>`;
 }
 
 /**
@@ -155,25 +177,19 @@ export const overviewView: ViewSpec = {
   id: 'overview',
   label: '概览',
   title: '概览',
-  desc: '本地服务、凭据、接入地址与默认参数的当前快照',
+  desc: '本地服务、默认参数与最近请求的当前快照',
 
   // 这一页不再有标题右侧的「刷新」。
   //
   // 它做的只是「从本地后端重读一遍状态」（四个不发网络的 IPC），而这件事四条路径都在自动做：
   // 首屏、每个动作收尾、后端推送事件、窗口重新可见 / 重新获得焦点。留一颗按钮在那里，
   // 用户只会得到一个问题 ——「它到底刷新了什么」，答不上来就说明它不该在。
-  //
-  // 唯一没被自动覆盖的场景（应用一直开着、用户在窗口外面登录了 Kiro）现在由
-  // 「Kiro 凭据」卡片里的「重新检测」接手：它出现在凭据不可用的那一刻，
-  // 正好在「请先登录 Kiro IDE / 执行 kiro-cli login」那句提示旁边。
   head: () => '',
 
   body: (state) => {
     const status = state.status;
     const summary = summarizeStatus(state);
     const running = Boolean(status?.running);
-    const access = state.access;
-    const hasKey = Boolean(access?.hasApiKey);
     const models = state.models;
     const usage = state.usage;
     const available = Boolean(status?.available);
@@ -190,11 +206,6 @@ export const overviewView: ViewSpec = {
       isPending(state, ACTION.stopProxy) ? '停止中…' : '停止代理',
       isPending(state, ACTION.stopProxy) ? '停止代理' : '停止中…',
     );
-    const refreshText = swapLabel(
-      isPending(state, ACTION.refreshToken) ? '刷新中…' : '刷新凭据',
-      isPending(state, ACTION.refreshToken) ? '刷新凭据' : '刷新中…',
-    );
-    const expiryNote = status?.expiresAt ? remainingUntil(status.expiresAt) : '';
 
     const serviceCard = `
       <div class="card">
@@ -237,75 +248,12 @@ export const overviewView: ViewSpec = {
         })}
       </div>`;
 
-    // 凭据这一格有两种完全不同的处境，动作也不同 —— 所以按钮跟着处境走：
-    //
-    // * 凭据可用 → 「账号管理」去切换 / 移除账号，「刷新凭据」真去上游 OIDC 换 token
-    //   （等网络，但不锁页面）。登录 / 退出登录都搬到了账号分区：同一件事有两个入口，
-    //   迟早出现「在这边退出了，那边还显示在登录」。
-    // * 凭据不可用 → 「登录」打开设备码弹窗，「重新检测」只重读本地。此时「刷新凭据」
-    //   必然失败（没有 refreshToken 可刷），摆在那里只会把人引到一条死路上；
-    //   而人真正会做的事是去窗口外面登录一次，再回来问「好了没」。
-    const credentialAction = !status
-      ? ''
-      : available
-        ? `<button class="small" data-action="goto" data-view="accounts">账号管理</button>` +
-          `<button class="small" data-action="refresh-token"
-                   ${actionAttrs(state, ACTION.refreshToken)}>${refreshText}</button>`
-        : `<button class="small" data-action="open-modal" data-modal="login">登录</button>` +
-          `<button class="small" data-action="refresh">重新检测</button>`;
-
-    const credentialBody = !status
-      ? note('正在读取凭据状态…')
-      : available
-        ? kvList([
-            kv('账号', esc(status.activeAccountLabel ?? '—')),
-            kv('来源', esc(status.authSource)),
-            kv(
-              '到期',
-              status.expiresAt
-                ? `<code>${esc(localTime(status.expiresAt))}</code>${expiryNote ? `（${expiryNote}）` : ''}`
-                : '—',
-            ),
-          ])
-        : note(
-            '未找到账号。点上方「登录」用 Builder ID / IAM Identity Center 直接登录；' +
-              '也可以先登录 Kiro IDE 或执行 <code>kiro-cli login</code>，完成后点「重新检测」。',
-            'warn',
-          );
-
-    const credentialCard = `
-      <div class="card">
-        <div class="card-head">
-          <span class="card-title">Kiro 凭据</span>
-          <span class="card-head-spacer"></span>
-          ${credentialAction}
-        </div>
-        ${credentialBody}
-      </div>`;
-
-    const accessCard = `
-      <div class="card">
-        <div class="card-head">
-          <span class="card-title">接入地址</span>
-          <span class="card-head-spacer"></span>
-          <button class="small" data-action="goto" data-view="endpoints">
-            查看接入明细<span class="btn-arrow">${ICON.chevron}</span>
-          </button>
-        </div>
-        <ul class="endpoint-list">
-          ${endpointRow('Anthropic', access?.anthropicBaseUrl ?? '', 'anthropic_base_url', hasKey)}
-          ${endpointRow('OpenAI', access?.openaiBaseUrl ?? '', 'openai_base_url', hasKey)}
-        </ul>
-      </div>`;
-
+    // 凭据与接入地址不再在这里重复：账号在「账号」页、地址在「协议接入」页。
     return `
       ${serviceCard}
       ${tiles}
       ${sidecarHint(state)}
-      <div class="grid-2">
-        ${credentialCard}
-        ${accessCard}
-      </div>
-      ${prefsCard(state)}`;
+      ${prefsCard(state)}
+      ${requestLogCard(state)}`;
   },
 };
