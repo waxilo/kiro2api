@@ -2,10 +2,10 @@
 # 由网关以远程 HTTPS 域名（默认 https://kiro-pool.sloan.dpdns.org）对外提供，桌面端默认打该域名。
 #
 #   docker compose up -d --build     # 或 npm run up
-#   curl http://127.0.0.1:8787/v1/health            # 本机调试入口（仅 127.0.0.1）
+#   curl http://127.0.0.1:7005/v1/health            # 本机调试入口（仅 127.0.0.1）
 #   curl https://kiro-pool.sloan.dpdns.org/v1/health  # 经共享网关的远程入口
 #
-# 127.0.0.1:8787 只给本机调试 / 反向代理用；远程请求一律走网关域名（TLS 由网关终止）。
+# 127.0.0.1:7005 只给本机调试 / 反向代理用；远程请求一律走网关域名（TLS 由网关终止）。
 # 池 UUID 是申请绑定入口，masterToken 与已同意从设备凭据决定能否读到整池令牌，不要在明文
 # HTTP 上直接暴露到公网。
 services:
@@ -15,14 +15,14 @@ services:
     container_name: kiro2api-pool
     restart: unless-stopped
     environment:
-      - PORT=8787
+      - PORT=7005
       - DB_PATH=/data/pool.sqlite
     ports:
-      - "${APP_BIND_ADDR:-127.0.0.1}:${APP_PORT:-8787}:8787"
+      - "${APP_BIND_ADDR:-127.0.0.1}:${APP_PORT:-7005}:7005"
     volumes:
       - pool-data:/data
     networks:
-      # 共享公网网关网络：让 gw 的 nginx 按 Host 转发到 kiro2api-pool:8787
+      # 共享公网网关网络：让 gw 的 nginx 按 Host 转发到 kiro2api-pool:7005
       # （域名登记在网关侧：conf.d/kiro-pool.conf）。没有网关的机器可先
       # `docker network create gw_default`，或只用 127.0.0.1 的本地端口。
       - gw_default
@@ -33,7 +33,7 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+          "fetch('http://127.0.0.1:7005/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 5s

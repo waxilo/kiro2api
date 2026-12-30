@@ -75,7 +75,7 @@ use crate::prefs;
 
 /// 远程云池地址（与 workbuddy 助手同一套远端池模式：客户端编译期常量指向网关域名，
 /// 不是本机回环地址）。容器连上共享网关 `gw_default`，网关注册 `kiro-pool.sloan.dpdns.org`
-/// → `kiro2api-pool:8787`；本机直连调试仍可改回 `http://127.0.0.1:8787`。
+/// → `kiro2api-pool:7005`；本机直连调试仍可改回 `http://127.0.0.1:7005`。
 pub(crate) const DEFAULT_SERVER: &str = "https://kiro-pool.sloan.dpdns.org";
 /// 旧版内置默认地址：只用于把历史配置里的默认值升级成远端域名（已绑定的池保留各自地址）。
 const LEGACY_DEFAULT_SERVER: &str = "http://127.0.0.1:8787";

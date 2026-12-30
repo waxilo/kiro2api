@@ -36,20 +36,20 @@
 cd server
 docker compose up -d --build        # 或 npm run up（容器接入共享网关 gw_default）
 curl https://kiro-pool.sloan.dpdns.org/v1/health   # 远程入口（HTTPS 域名，经共享网关）
-curl http://127.0.0.1:8787/v1/health               # 本机调试入口（仅 127.0.0.1）
+curl http://127.0.0.1:7005/v1/health               # 本机调试入口（仅 127.0.0.1）
 ```
 
 - `docker-compose.yml` 把容器挂到外部网络 `gw_default`（共享网关 `../gw`），网关侧登记
-  `kiro-pool.sloan.dpdns.org → kiro2api-pool:8787`（`gw/conf.d/kiro-pool.conf`），
+  `kiro-pool.sloan.dpdns.org → kiro2api-pool:7005`（`gw/conf.d/kiro-pool.conf`），
   Cloudflare 隧道通配 `*.sloan.dpdns.org` 自动覆盖该域名，TLS 由网关 / Cloudflare 终止。
 - 没有共享网关的机器：先 `docker network create gw_default`（或删掉 compose 里的 `networks` 段），
-  只通过 `http://127.0.0.1:8787` 本地访问；桌面端把服务地址手动改成对应地址即可。
-- 远程调用一律走 HTTPS 域名；`127.0.0.1:8787` 只作本机调试 / 自建反代上游。
+  只通过 `http://127.0.0.1:7005` 本地访问；桌面端把服务地址手动改成对应地址即可。
+- 远程调用一律走 HTTPS 域名；`127.0.0.1:7005` 只作本机调试 / 自建反代上游。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `APP_BIND_ADDR` | `127.0.0.1` | 宿主机绑定地址；要给局域网/其它机器访问改成 `0.0.0.0`（建议前面套网关/TLS） |
-| `APP_PORT` | `8787` | 宿主机端口 |
+| `APP_PORT` | `7005` | 宿主机端口 |
 | `DB_PATH` | `/data/pool.sqlite` | 容器内 SQLite 路径，已挂到命名卷 `pool-data` |
 
 - 镜像基于 `node:24-alpine`，**零第三方依赖**（用 Node 内置 `node:sqlite`），不需要 `npm install`。
@@ -60,7 +60,7 @@ curl http://127.0.0.1:8787/v1/health               # 本机调试入口（仅 12
 
 `uuid` + 设备凭据（`masterToken` 或从设备 `deviceId`）才决定能不能读到整池 token，
 但 `uuid` 仍是申请绑定的入口，**服务必须放在 TLS 后面**。本机部署已挂共享网关
-（`kiro-pool.sloan.dpdns.org` → `kiro2api-pool:8787`，HTTPS 由网关终止）；换机器部署时同样挂到
+（`kiro-pool.sloan.dpdns.org` → `kiro2api-pool:7005`，HTTPS 由网关终止）；换机器部署时同样挂到
 HTTPS 网关 / 隧道，不要在明文 HTTP 上直接暴露到公网。
 
 ---
@@ -204,7 +204,7 @@ body: { "actor": "kiro2api:<设备 id>" }
 ### curl 示例：主从完整流程
 
 ```bash
-BASE=https://kiro-pool.sloan.dpdns.org   # 本机调试可改回 http://127.0.0.1:8787
+BASE=https://kiro-pool.sloan.dpdns.org   # 本机调试可改回 http://127.0.0.1:7005
 
 # 1) 主设备上传账号列表 → 拿到池 uuid 与 masterToken
 curl -s -X POST $BASE/v1/pool -H 'content-type: application/json' -d '{

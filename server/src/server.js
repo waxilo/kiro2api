@@ -10,7 +10,7 @@ import worker from './index.js';
 import { createDatabase, dbPathFromEnv } from './db.js';
 import { ensureSchema } from './schema.js';
 
-const PORT = Number(process.env.PORT || 8787);
+const PORT = Number(process.env.PORT || 7005);
 const HOST = process.env.HOST || '0.0.0.0';
 // 一池上限 200 条、每条是 token JSON（几 KB）+ 可选的 IdC 注册文件。8MB 远超合法请求，
 // 又挡住「一个超大 body 被完整读进内存再 JSON.parse」。
