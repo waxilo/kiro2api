@@ -12,26 +12,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  # mac 双目标合并到单台 macos-latest runner 串行构建（与 release.yml 一致），
+  # 避免两个并行 job 抢不到 mac runner 在 15 分钟后被平台取消。
+  build-macos:
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        # 平台标签与 release.yml 保持一致（小写 + 连字符），免得同一个平台在两处叫两个名字。
-        include:
-          - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
-            name: macos-arm64
-          - platform: macos-latest
-            args: '--target x86_64-apple-darwin'
-            name: macos-x64
-          - platform: windows-latest
-            args: ''
-            name: windows-x64
-
-    runs-on: ${{ matrix.platform }}
-    name: Build ${{ matrix.name }}
+    runs-on: macos-latest
+    name: Build macOS (arm64 + x64)
 
     steps:
       - uses: actions/checkout@v4
@@ -41,13 +28,12 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
-          # 前端工程已迁入 desktop/，setup-node 默认在仓库根找 lock，必须显式指定
           cache-dependency-path: desktop/package-lock.json
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -58,27 +44,76 @@ jobs:
         working-directory: desktop
         run: npm ci
 
-      # 测试只在一个平台跑一次，避免矩阵重复；构建在全部平台执行
+      # 测试只跑一次（在 macOS 上跑原生 host triple）
       - name: Frontend type check
-        if: matrix.name == 'macos-x64'
         working-directory: desktop
         run: npx tsc --noEmit
 
       - name: Rust tests
-        if: matrix.name == 'macos-x64'
         working-directory: desktop/src-tauri
         run: cargo test
+
+      - name: Build Tauri app arm64
+        working-directory: desktop
+        run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}' --target aarch64-apple-darwin
+
+      - name: Upload artifacts (kiro2api-macos-arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiro2api-macos-arm64
+          path: desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/**
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build Tauri app x64
+        working-directory: desktop
+        run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}' --target x86_64-apple-darwin
+
+      - name: Upload artifacts (kiro2api-macos-x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiro2api-macos-x64
+          path: desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/**
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    name: Build windows-x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
 
       - name: Build Tauri app
         # CI 无签名私钥，临时关闭 updater 产物以避免签名失败；Release 工作流才生成并签名
         working-directory: desktop
-        run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.args }}
+        run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kiro2api-${{ matrix.name }}
-          # macOS 交叉编译产物落在 target/<triple>/release/bundle/
-          path: desktop/src-tauri/target/**/release/bundle/**
+          name: kiro2api-windows-x64
+          path: desktop/src-tauri/target/release/bundle/**
           if-no-files-found: error
           retention-days: 14

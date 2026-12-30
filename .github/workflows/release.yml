@@ -22,27 +22,16 @@ env:
   PRODUCT: kiro2api
 
 jobs:
-  build:
+  # 两个 mac 目标放在同一台 macos-latest runner 上串行交叉编译：
+  # macos-latest 实际解析到 arm64 runner，开两个并行 job 会争抢稀缺的 mac runner 配额，
+  # 曾连续出现其中一个 job 15 分钟抢不到 runner 被取消（job not acquired），导致整个发布流产。
+  # 单 job 只需 1 个 mac runner；产物 artifact 名仍为 macos-arm64 / macos-x64 / windows-x64，
+  # 供下游 publish 按平台名精确取包。
+  build-macos:
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        # 平台标签（name）既是 job 间的 artifact 名，也是发布产物 <名称>_<版本>_<平台> 里的
-        # <平台> 段，所以统一成「小写 + 连字符」，并与 ci.yml 保持一致。
-        include:
-          - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
-            name: macos-arm64
-          - platform: macos-latest
-            args: '--target x86_64-apple-darwin'
-            name: macos-x64
-          - platform: windows-latest
-            args: ''
-            name: windows-x64
-
-    runs-on: ${{ matrix.platform }}
-    name: Build ${{ matrix.name }}
+    runs-on: macos-latest
+    name: Build macOS (arm64 + x64)
 
     steps:
       - uses: actions/checkout@v4
@@ -52,13 +41,67 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
-          # 前端工程已迁入 desktop/，setup-node 默认在仓库根找 lock，必须显式指定
           cache-dependency-path: desktop/package-lock.json
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build Tauri app arm64（含更新包与签名）
+        env: &tauri-signing
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        # ⚠️ `--` 不能省：npm 会把 `--target` 当成自己的配置项吃掉
+        working-directory: desktop
+        run: npm run tauri build -- --target aarch64-apple-darwin
+
+      - name: Upload build artifacts (macos-arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/**
+          if-no-files-found: error
+
+      - name: Build Tauri app x64（含更新包与签名）
+        env: *tauri-signing
+        working-directory: desktop
+        run: npm run tauri build -- --target x86_64-apple-darwin
+
+      - name: Upload build artifacts (macos-x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-x64
+          path: desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/**
+          if-no-files-found: error
+
+  build-windows:
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    name: Build windows-x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -70,25 +113,19 @@ jobs:
         run: npm ci
 
       - name: Build Tauri app（含更新包与签名）
-        env:
-          # 私钥与口令来自仓库 Secrets；没有它们则 createUpdaterArtifacts 无法签名
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        # ⚠️ `--` 不能省：npm 会把 `--target` 当成自己的配置项吃掉（只留个 warn），
-        # 实际执行的是 `tauri build aarch64-apple-darwin` —— triple 成了位置参数，
-        # 一路传给 cargo build 报 `unexpected argument`。Windows 的 args 是空串才没暴露。
+        env: *tauri-signing
         working-directory: desktop
-        run: npm run tauri build -- ${{ matrix.args }}
+        run: npm run tauri build
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: desktop/src-tauri/target/**/release/bundle/**
+          name: windows-x64
+          path: desktop/src-tauri/target/release/bundle/**
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     name: Publish Release
 
